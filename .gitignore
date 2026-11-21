@@ -1,0 +1,78 @@
+# ==========================================
+# SIRASA - Git Ignore
+# ==========================================
+
+# 1. Environment dan konfigurasi rahasia
+.env
+.env.*
+!.env.example
+
+.venv/
+venv/
+env/
+
+# 2. Cache Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 3. Editor dan sistem operasi
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 4. Log dan file sementara
+logs/
+*.log
+_voice_tmp/
+tmp/
+temp/
+
+# 5. Voice Engine & Model
+assets/tts/bin/
+assets/tts/models/
+assets/tts/pocket/
+assets/tts/sherpa/
+
+# 6. Cache audio dan model tambahan
+voice_benchmark_cache/
+*.wav
+
+# 7. Hasil testing dan build
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# 8. Backup database
+*.backup
+*.dump
+*.sql.gz
+*.sqlite3
+
+# ==========================================
+# Pocket TTS ONNX - Model & Voice Assets
+# ==========================================
+
+# Model Pocket ONNX (dipasang terpisah)
+assets/tts/pocket_onnx/onnx/
+
+# Sampel dan aset suara Pocket
+assets/tts/pocket_onnx/voices/*
+
+# Tetap simpan dokumentasi
+!assets/tts/pocket_onnx/voices/README.md
+
+# ==========================================
+# SIRASA - Dokumen Lokal dan Backup Patch
+# ==========================================
+
+# Dokumen daftar akun dan password demo
+docs/DAFTAR_DATA_SEED_SIRASA_TANPA_ANTRIAN.docx
+
+# Backup installer patch lama
+.sirasa_patch_backups/

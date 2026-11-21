@@ -1,0 +1,176 @@
+"""Pembacaan monitoring Admin. Tidak mengunci antrean atau mengubah data."""
+from .loket_repo import _DAILY_STREAK
+
+
+def fetch(connection, sql, params=()):
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params)
+        columns = [c.name for c in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def clock(connection):
+    return fetch(connection, "SELECT transaction_timestamp() AT TIME ZONE 'Asia/Jakarta' AS wib")[0]['wib']
+
+
+def attendance(connection, day):
+    return fetch(connection, """
+        SELECT da.id, da.duty_type AS role, da.status AS assignment_status,
+               u.full_name AS staff, (u.is_active AND u.role=da.duty_type) AS account_active,
+               s.name AS shift, s.start_time, s.end_time, s.is_active AS shift_active,
+               COALESCE(ct.name, cl.name, r.name) AS location,
+               da.counter_id, COALESCE(da.clinic_id,r.clinic_id) AS clinic_id,
+               da.room_id, da.shift_id,
+               COALESCE(ct.is_active,cl.is_active,r.is_active AND rc.is_active,FALSE) AS location_active,
+               a.checked_in_at AT TIME ZONE 'Asia/Jakarta' AS check_in,
+               a.checked_out_at AT TIME ZONE 'Asia/Jakarta' AS check_out, a.availability
+          FROM sirasa.duty_assignments da
+          JOIN sirasa.users u ON u.id=da.user_id
+          JOIN sirasa.shifts s ON s.id=da.shift_id
+          LEFT JOIN sirasa.attendances a ON a.assignment_id=da.id
+          LEFT JOIN sirasa.counters ct ON ct.id=da.counter_id
+          LEFT JOIN sirasa.clinics cl ON cl.id=da.clinic_id
+          LEFT JOIN sirasa.rooms r ON r.id=da.room_id
+          LEFT JOIN sirasa.clinics rc ON rc.id=r.clinic_id
+         WHERE da.work_date=%s AND da.duty_type IN ('LOKET','POLI','DOKTER')
+         ORDER BY s.start_time, da.duty_type, u.full_name,da.id
+    """, (day,))
+
+
+def totals(connection, day):
+    return fetch(connection, """
+        SELECT (SELECT count(*) FROM sirasa.tickets WHERE service_date=%s) AS issued,
+               (SELECT count(*) FROM sirasa.tickets WHERE service_date=%s AND final_status='SELESAI') AS completed,
+               (SELECT count(*) FROM sirasa.counter_services cs JOIN sirasa.tickets t ON t.id=cs.ticket_id
+                 WHERE t.service_date=%s AND cs.result='BERHASIL') AS registered,
+               (SELECT count(*) FROM sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id
+                 WHERE t.service_date=%s AND q.stage='LOKET' AND q.status='MENUNGGU') AS loket_waiting,
+               (SELECT count(*) FROM sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id
+                 WHERE t.service_date=%s AND q.stage='POLI' AND q.status='MENUNGGU') AS poli_waiting,
+               (SELECT count(*) FROM sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id
+                 WHERE t.service_date < %s AND q.status IN ('DIPANGGIL','DILAYANI')
+                 AND (q.claimed_counter_id IS NOT NULL OR q.claimed_room_id IS NOT NULL)) AS old_claims,
+               (SELECT count(*) FROM sirasa.counters WHERE is_active) AS counters,
+               (SELECT count(*) FROM sirasa.clinics WHERE is_active) AS clinics,
+               (SELECT count(*) FROM sirasa.rooms WHERE is_active) AS rooms,
+               (SELECT count(*) FROM sirasa.shifts WHERE is_active) AS shifts,
+               (SELECT count(*) FROM sirasa.users WHERE is_active) AS active_staff,
+               (SELECT count(*) FROM sirasa.users) AS total_staff
+    """, (day,)*6)[0]
+
+
+def loket(connection, day):
+    counters = fetch(connection, """
+        SELECT c.id,c.name,c.is_active,q.status,t.daily_number,t.category,t.service_date
+        FROM sirasa.counters c
+        LEFT JOIN sirasa.queue_entries q ON q.claimed_counter_id=c.id AND q.stage='LOKET'
+            AND q.status IN ('DIPANGGIL','DILAYANI')
+        LEFT JOIN sirasa.tickets t ON t.id=q.ticket_id
+        ORDER BY c.code,c.id
+    """)  # Klaim dari tanggal lama tetap terlihat, dengan tanda khusus pada UI.
+    groups = fetch(connection, """
+        SELECT t.category,q.status,count(*) AS count
+        FROM sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id
+        WHERE t.service_date=%s AND q.stage='LOKET'
+          AND q.status IN ('MENUNGGU','DITANGGUHKAN')
+        GROUP BY t.category,q.status
+    """, (day,))
+    # Snapshot tanggal yang sama dengan laporan; urutan dan limit identik dengan Loket.
+    streak_sql = _DAILY_STREAK.replace("(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date", "%s")
+    controls = fetch(connection, "SELECT qc.id," + streak_sql + " AS priority_streak FROM sirasa.queue_controls qc WHERE qc.queue_kind='LOKET'", (day,))
+    streak = controls[0]['priority_streak'] if controls else None
+    waiting = []
+    if controls:
+        for category in ('REGULER','PRIORITAS'):
+            waiting.extend(fetch(connection, """
+                SELECT t.daily_number,t.category,q.call_cycles
+                FROM sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id
+                WHERE q.queue_control_id=%s AND q.stage='LOKET' AND q.status='MENUNGGU'
+                  AND t.category=%s AND t.service_date=%s
+                ORDER BY q.queue_order,q.id LIMIT 3
+            """, (controls[0]['id'],category,day)))
+    return dict(counters=counters, groups=groups, streak=streak, waiting=waiting)
+
+
+def poli(connection, day, now):
+    clinics = fetch(connection, """
+        SELECT c.id,c.name,c.is_active,
+            count(q.id) FILTER (WHERE q.status='MENUNGGU') AS waiting,
+            count(q.id) FILTER (WHERE q.status='DIPANGGIL') AS called,
+            count(q.id) FILTER (WHERE q.status='DILAYANI') AS serving,
+            count(q.id) FILTER (WHERE q.status='DITANGGUHKAN') AS suspended
+        FROM sirasa.clinics c LEFT JOIN sirasa.queue_controls qc ON qc.clinic_id=c.id AND qc.queue_kind='POLI'
+        LEFT JOIN (sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id AND t.service_date=%s)
+          ON q.queue_control_id=qc.id AND q.stage='POLI'
+        GROUP BY c.id,c.name,c.is_active,c.code ORDER BY c.code,c.id
+    """, (day,))
+    sessions = fetch(connection, """
+        SELECT cs.id, cs.clinic_id,s.name AS shift,s.start_time,s.end_time,
+               CASE WHEN c.is_active AND s.is_active AND %s >= s.start_time AND %s < s.end_time
+                    THEN sirasa.available_clinic_slots(cs.id) ELSE NULL END AS slots
+        FROM sirasa.clinic_sessions cs JOIN sirasa.shifts s ON s.id=cs.shift_id
+        JOIN sirasa.clinics c ON c.id=cs.clinic_id
+        WHERE cs.service_date=%s ORDER BY s.start_time,cs.id
+    """, (now.time(),now.time(),day))
+    rooms = fetch(connection, """
+        SELECT r.id,r.clinic_id,r.name,r.is_active,q.status,t.daily_number,t.service_date,
+               (e.id IS NOT NULL) AS exam_active, et.daily_number AS exam_number, et.service_date AS exam_date
+        FROM sirasa.rooms r LEFT JOIN sirasa.queue_entries q ON q.claimed_room_id=r.id
+             AND q.stage='POLI' AND q.status IN ('DIPANGGIL','DILAYANI')
+        LEFT JOIN sirasa.tickets t ON t.id=q.ticket_id
+        LEFT JOIN sirasa.examinations e ON e.room_id=r.id AND e.ended_at IS NULL
+        LEFT JOIN sirasa.visits ev ON ev.id=e.visit_id LEFT JOIN sirasa.tickets et ON et.id=ev.ticket_id
+        ORDER BY r.code,r.id
+    """)
+    return dict(clinics=clinics,sessions=sessions,rooms=rooms)
+
+
+# Hanya kolom operasional; tidak mengambil identitas pasien, JSON audit atau rahasia akun.
+HISTORY = {
+    'attendance': """SELECT da.id, da.work_date, u.full_name AS staff,da.duty_type AS role,
+                      da.status AS assignment_status,s.name AS shift,s.start_time,s.end_time,
+                      COALESCE(ct.name,cl.name,r.name) AS location,
+                      a.checked_in_at AT TIME ZONE 'Asia/Jakarta' AS check_in,
+                      a.checked_out_at AT TIME ZONE 'Asia/Jakarta' AS check_out,a.availability
+                FROM sirasa.duty_assignments da JOIN sirasa.users u ON u.id=da.user_id JOIN sirasa.shifts s ON s.id=da.shift_id
+                LEFT JOIN sirasa.attendances a ON a.assignment_id=da.id LEFT JOIN sirasa.counters ct ON ct.id=da.counter_id
+                LEFT JOIN sirasa.clinics cl ON cl.id=da.clinic_id LEFT JOIN sirasa.rooms r ON r.id=da.room_id
+                WHERE da.work_date >= %s AND da.work_date <= %s AND da.duty_type IN ('LOKET','POLI','DOKTER')
+                ORDER BY s.start_time, da.id LIMIT 101""",
+    'calls': """SELECT ce.id, ce.called_at AT TIME ZONE 'Asia/Jakarta' AS at,
+                t.daily_number,t.service_date,q.stage, t.category,ce.call_type,
+                ce.cycle_number,ce.attempt_number,COALESCE(c.name,r.name) AS location,
+                u.full_name AS staff
+                FROM sirasa.call_events ce JOIN sirasa.queue_entries q ON q.id=ce.queue_entry_id
+                JOIN sirasa.tickets t ON t.id=q.ticket_id
+                LEFT JOIN sirasa.counters c ON c.id=ce.counter_id LEFT JOIN sirasa.rooms r ON r.id=ce.room_id
+                JOIN sirasa.attendances a ON a.id=ce.caller_attendance_id JOIN sirasa.duty_assignments da ON da.id=a.assignment_id
+                JOIN sirasa.users u ON u.id=da.user_id
+                WHERE ce.called_at >= (%s::date::timestamp AT TIME ZONE 'Asia/Jakarta')
+                AND ce.called_at < ((%s::date+1)::timestamp AT TIME ZONE 'Asia/Jakarta') ORDER BY ce.called_at DESC,ce.id DESC LIMIT 101""",
+    'tts': """SELECT te.id,te.created_at AT TIME ZONE 'Asia/Jakarta' AS at,
+                t.daily_number,t.service_date,q.stage,te.state,ce.call_type,ce.attempt_number,ce.cycle_number,
+                te.claimed_at AT TIME ZONE 'Asia/Jakarta' AS claimed_at,te.finished_at AT TIME ZONE 'Asia/Jakarta' AS finished_at,
+                (te.failure_note IS NOT NULL) AS has_failure_note
+                FROM sirasa.tts_events te JOIN sirasa.call_events ce ON ce.id=te.call_event_id
+                JOIN sirasa.queue_entries q ON q.id=ce.queue_entry_id JOIN sirasa.tickets t ON t.id=q.ticket_id
+                WHERE te.created_at >= (%s::date::timestamp AT TIME ZONE 'Asia/Jakarta')
+                AND te.created_at < ((%s::date+1)::timestamp AT TIME ZONE 'Asia/Jakarta') ORDER BY te.created_at DESC,te.id DESC LIMIT 101""",
+    'activity': """SELECT al.id,al.created_at AT TIME ZONE 'Asia/Jakarta' AS at,
+                al.action,al.entity_name,COALESCE(u.full_name,'Sistem / tidak diketahui') AS staff
+                FROM sirasa.activity_logs al LEFT JOIN sirasa.users u ON u.id=al.actor_user_id
+                WHERE al.created_at >= (%s::date::timestamp AT TIME ZONE 'Asia/Jakarta')
+                AND al.created_at < ((%s::date+1)::timestamp AT TIME ZONE 'Asia/Jakarta') ORDER BY al.created_at DESC,al.id DESC LIMIT 101""",
+    'service': """SELECT cs.id,cs.started_at AT TIME ZONE 'Asia/Jakarta' AS at,
+                t.daily_number,t.service_date,t.category,cs.result,c.name AS location,cl.name AS clinic,v.status AS visit_status,
+                cs.finished_at AT TIME ZONE 'Asia/Jakarta' AS finished_at
+                FROM sirasa.counter_services cs JOIN sirasa.tickets t ON t.id=cs.ticket_id
+                JOIN sirasa.counters c ON c.id=cs.counter_id LEFT JOIN sirasa.clinics cl ON cl.id=cs.requested_clinic_id
+                LEFT JOIN sirasa.visits v ON v.counter_service_id=cs.id
+                WHERE cs.started_at >= (%s::date::timestamp AT TIME ZONE 'Asia/Jakarta')
+                AND cs.started_at < ((%s::date+1)::timestamp AT TIME ZONE 'Asia/Jakarta') ORDER BY cs.started_at DESC,cs.id DESC LIMIT 101""",
+}
+
+
+def history(connection, kind, day):
+    return fetch(connection,HISTORY[kind],(day,day))
