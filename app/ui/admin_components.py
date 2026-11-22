@@ -2,6 +2,20 @@
 import re
 from prompt_toolkit.utils import get_cwidth
 from .auth_workspace import safe_text
+from .animations import WAVES
+
+# Sumber clock dari animasi lama. Marker TTS bukan indikator PLAYING.
+_TTS_PENDING_DOTS = ('●·····', '·●····', '··●···', '···●··')
+
+
+def _tts_pending_dot(wave):
+    """Ganti frame gelombang bawaan menjadi titik proses tanpa ubah workspace."""
+    try:
+        index = WAVES.index(wave)
+    except ValueError:
+        return _TTS_PENDING_DOTS[0]
+    return _TTS_PENDING_DOTS[index % len(_TTS_PENDING_DOTS)]
+
 
 
 def clip(text, width):
@@ -53,7 +67,7 @@ def value_style(value):
     return ''
 
 
-def make_card(title, lines, width, *, kind='center', accent='class:rule', changed=False, phase=0, number_reveal=None, voice_wave=None):
+def make_card(title, lines, width, *, kind='center', accent='class:rule', changed=False, phase=0, number_reveal=None, voice_wave=None, voice_pending=None):
     """Baris berupa fragmen berwarna. Border terpisah dari teks."""
     inner=width-2; margin=2 if width>=12 else 1; available=max(1,inner-2*margin)
     rows=[]
@@ -82,24 +96,36 @@ def make_card(title, lines, width, *, kind='center', accent='class:rule', change
         line(parts[1] if active and len(parts)>1 else '—', 'class:warning' if active and len(parts)>1 and parts[1]=='PRIORITAS' else 'class:number')
         state=parts[2] if active and len(parts)>2 else first
         state_style='class:warning' if active and state=='DIPANGGIL' else 'class:success' if active and state=='DILAYANI' else 'class:muted'
-        # Nomor/status tetap. Gelombang cyan hanya pelengkap visual, tanpa label baru.
-        if active and state=='DIPANGGIL' and voice_wave:
-            contents=state+'  '+voice_wave
+        # Workspace lama mengirim frame WAVES untuk card yang dianimasikan.
+        # Jika substatus menyatakan TTS pending/proses, UBAH frame ke titik.
+        # Jangan tampilkan waveform seolah playback telah terverifikasi.
+        pending_tts=(active and state=='DIPANGGIL' and len(parts)>3 and
+                     parts[3].startswith(('Menunggu giliran pengumuman', 'Audio sedang diproses')))
+        marker=(voice_pending or _tts_pending_dot(voice_wave) if pending_tts else voice_wave)
+        if active and state=='DIPANGGIL' and marker:
+            tone='class:warning' if pending_tts else 'class:number'
+            contents=state+'  '+marker
             if get_cwidth(contents)<=available:
                 left=(available-get_cwidth(contents))//2
                 right=available-get_cwidth(contents)-left
                 rows.append([(accent,'│'),('', ' '*(margin+left)),
-                             (state_style,state),('', '  '),('class:number',voice_wave),
+                             (state_style,state),('', '  '),(tone,marker),
                              ('', ' '*(right+margin)),(accent,'│')])
             else:
                 line(state,state_style)
-                line(voice_wave,'class:number')
+                for part in wrap_cells(marker,available):line(part,tone)
         else:line(state,state_style)
+        if active and len(parts)>3:
+            detail=parts[3]
+            tone=('class:success' if detail.startswith(('✓ ', 'Pendaftaran aktif')) else
+                  'class:error' if detail=='Pengumuman suara gagal' else
+                  'class:warning' if detail.startswith(('Klaim tanggal lama','Pengumuman suara dilewati',
+                                                       'Audio sedang diproses','Menunggu giliran')) else 'class:muted')
+            for part in wrap_cells(detail,available):line(part,tone)
         rows.append([(accent,'├'+'─'*inner+'┤')])
         for text in remaining:
-            for part in wrap_cells(text,available):line(part,value_style(text.rsplit(' · ',1)[-1]) or ('class:success' if text=='Fasilitas aktif' else 'class:error' if text=='Fasilitas nonaktif' else ''))
-        if active and len(parts)>3:
-            for part in wrap_cells(parts[3],available):line(part,'class:warning')
+            tone='class:warning' if text.startswith('KLAIM TANGGAL LAMA') else value_style(text.rsplit(' · ',1)[-1]) or ('class:success' if text=='Fasilitas aktif' else 'class:error' if text=='Fasilitas nonaktif' else '')
+            for part in wrap_cells(text,available):line(part,tone)
     elif kind=='info':
         rows.append([(accent,'│'),('class:rule',' '*margin+'─'*available+' '*margin),(accent,'│')])
         pairs=[s.split(': ',1) for s in lines if ': ' in s]

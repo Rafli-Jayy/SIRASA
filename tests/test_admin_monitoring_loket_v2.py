@@ -9,6 +9,7 @@ from prompt_toolkit.utils import get_cwidth
 from app.ui.admin_monitor import loket_page, loket_operational_note, loket_substatus
 from app.ui.admin_components import make_card, metric_card
 from app.ui.admin_workspace import Page
+from app.ui.animations import WAVES
 
 DAY = date(2026, 11, 22)
 
@@ -47,8 +48,7 @@ def test_summary_keeps_existing_metrics_and_card_positions():
     assert [x[0] for x in page.cards[2:]]==['Loket 1','Loket 2']
     assert page.pagination=='Halaman 1/2 · 3 data'
     assert page.choices[0][0]==('page',1)
-    assert page.pending_voice_cards=={2}
-    assert page.voice_cards==set()
+    assert page.voice_cards=={2}
     summary = metric_card(page.cards[0][0],page.card_metrics[0],page.cards[0][1],72)
     assert 'OPERASIONAL' in visible(summary)
 
@@ -64,9 +64,8 @@ def test_summary_keeps_existing_metrics_and_card_positions():
 def test_voice_labels_do_not_fake_playback(voice_state,expected,pending):
     page=loket_page(data(counter(1,8,'DIPANGGIL',voice_state)),0)
     assert expected in page.cards[2][1][0]
-    assert (2 in page.pending_voice_cards) is pending
-    assert not page.voice_cards
-    rendered=make_card('Loket 1',page.cards[2][1],48,kind='status',voice_pending='··●···' if pending else None)
+    assert (2 in page.voice_cards) is pending
+    rendered=make_card('Loket 1',page.cards[2][1],48,kind='status',voice_wave=WAVES[2] if pending else None)
     text=visible(rendered)
     assert expected in text or (expected=='Audio sedang diproses · fase belum pasti' and 'fase belum pasti' in text)
     assert '▂▄▆█▆▄▂' not in text
@@ -80,13 +79,13 @@ def test_registration_is_not_claimed_as_live_typing():
     assert 'Pendaftaran aktif' in text
     assert 'DILAYANI' in text
     assert 'Form sedang diisi' not in text
-    assert not page.pending_voice_cards
+    assert not page.voice_cards
 
 
 def test_old_claim_has_warning_and_not_counted_as_today():
     old=counter(1,5,'DIPANGGIL','DIPROSES',day=DAY-timedelta(days=1))
     p=loket_page(data(old,attendance=[duty(1)]),0)
-    assert p.pending_voice_cards==set()
+    assert p.voice_cards==set()
     assert 'Dipanggil 0' in p.cards[0][1][0]
     assert 'Klaim tanggal lama' in p.cards[2][1][0]
     assert any('KLAIM TANGGAL LAMA' in line for line in p.cards[2][1])
@@ -105,7 +104,7 @@ def test_empty_idle_off_shift_and_missing_staff_not_invented():
 
 def test_narrow_card_keeps_substatus_with_wrapping():
     p=loket_page(data(counter(1,8,'DIPANGGIL','DIPROSES')),0)
-    rows=make_card('Loket 1',p.cards[2][1],21,kind='status',voice_pending='··●···')
+    rows=make_card('Loket 1',p.cards[2][1],21,kind='status',voice_wave=WAVES[2])
     txt=visible(rows)
     assert 'DIPANGGIL' in txt
     assert 'diproses' in txt and 'belum pasti' in txt
@@ -114,14 +113,13 @@ def test_narrow_card_keeps_substatus_with_wrapping():
 
 def test_page_metadata_default_and_only_monitor_loket_changed():
     page=Page('HALAMAN LAIN')
-    assert page.voice_cards==set() and page.pending_voice_cards==set()
+    assert page.voice_cards==set()
 
 
 def test_workspace_has_pending_indicator_without_changing_polling():
     source=Path('app/ui/admin_workspace.py').read_text(encoding='utf-8')
-    assert 'pending_voice_cards' in source
-    assert 'PENDING_VOICE_FRAMES' in source
-    assert 'voice_pending=voice_pending' in source
+    assert 'voice_cards' in source
+    assert 'voice_wave=voice_wave' in source
     # Sinkronisasi asli tetap menggunakan async poll; perubahan listener 001C
     # diuji oleh simulasi pemasangan terpisah.
     assert "voice_wave=WAVES" in source
@@ -130,8 +128,8 @@ def test_workspace_has_pending_indicator_without_changing_polling():
 
 def test_static_marker_is_configured_for_motion_off():
     p=loket_page(data(counter(1,8,'DIPANGGIL','MENUNGGU')),0)
-    text=visible(make_card('Loket 1',p.cards[2][1],46,kind='status',voice_pending='··●···'))
+    text=visible(make_card('Loket 1',p.cards[2][1],46,kind='status',voice_wave=WAVES[0]))
     assert 'Menunggu giliran pengumuman suara' in text
-    assert '··●···' in text
+    assert '●·····' in text
     # Saat motion nonaktif workspace memakai frame statis.
-    assert "if self.motion.enabled else PENDING_VOICE_FRAMES[2]" in Path('app/ui/admin_workspace.py').read_text(encoding='utf-8')
+    assert 'if self.motion.enabled else WAVES[0]' in Path('app/ui/admin_workspace.py').read_text(encoding='utf-8')

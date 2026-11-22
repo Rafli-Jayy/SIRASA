@@ -61,6 +61,46 @@ def dashboard_page(data):
                 card_metrics={1:[('Tiket',t['issued'],'class:number'),('Terdaftar',t['registered'],'class:number'),('Selesai',t['completed'],'class:success')]},card_bands=[(0,1),(2,3),(4,)],card_kinds={0:'stats',1:'stats',2:'metric',3:'metric',4:'alert' if attention else 'center'},summary=summary)
 
 
+def loket_operational_note(data):
+    """Ringkasan berbasis snapshot, bukan aktivitas formulir/animasi terminal."""
+    counters = data.get('counters', [])
+    today = data['day']
+    active_counter_ids = {r['id'] for r in counters if r['is_active']}
+    ready = '—'
+    if 'attendance' in data:
+        # Duty.can_work Loket mensyaratkan availability AKTIF, shift, dan
+        # fasilitas aktif. Snapshot attendance_state sudah mengecek syarat lain.
+        ready_ids = {r['counter_id'] for r in data['attendance']
+                     if r.get('role') == 'LOKET' and r.get('state') == 'AKTIF'
+                     and r.get('in_shift') and r.get('assignment_status') == 'TERJADWAL'
+                     and r.get('counter_id') in active_counter_ids}
+        ready = str(len(ready_ids))
+    called = len({r['id'] for r in counters
+                  if r.get('status') == 'DIPANGGIL' and r.get('service_date') == today})
+    registering = len({r['id'] for r in counters
+                       if r.get('status') == 'DILAYANI' and r.get('service_date') == today})
+    return f'OPERASIONAL · Siap {ready} · Dipanggil {called} · Pendaftaran aktif {registering}'
+
+
+def loket_substatus(row, day):
+    """Substatus terkonfirmasi. DIPROSES tidak membuktikan audio PLAYING."""
+    if row.get('service_date') is not None and row['service_date'] != day:
+        return 'Klaim tanggal lama · perlu pemeriksaan', False
+    if row.get('status') == 'DILAYANI':
+        return 'Pendaftaran aktif · nomor sedang ditangani', False
+    if row.get('status') != 'DIPANGGIL':
+        return 'Status pelayanan belum terverifikasi', False
+    state = row.get('voice_state')
+    labels = {
+        'MENUNGGU': ('Menunggu giliran pengumuman suara', True),
+        'DIPROSES': ('Audio sedang diproses · fase belum pasti', True),
+        'DIPUTAR': ('✓ Audio selesai · menunggu keputusan hadir', False),
+        'GAGAL': ('Pengumuman suara gagal', False),
+        'DILEWATI': ('Pengumuman suara dilewati', False),
+    }
+    return labels.get(state, ('Status suara tidak terverifikasi', False))
+
+
 def page_slice(rows,index,size=2):
     pages=max(1,(len(rows)+size-1)//size);index=max(0,min(index,pages-1))
     choices=[]
@@ -73,25 +113,31 @@ def loket_page(data,index):
     groups=data['groups']; counts={c:sum(r['count'] for r in groups if r['category']==c and r['status']=='MENUNGGU') for c in ('REGULER','PRIORITAS')}
     suspended=sum(r['count'] for r in groups if r['status']=='DITANGGUHKAN')
     rows,info,choices,_=page_slice(data['counters'],index)
-    cards=[('ANTREAN LOKET · '+date_label(data['day']),[])]
+    cards=[('ANTREAN LOKET · '+date_label(data['day']),[loket_operational_note(data)])]
     number_width=max([3]+[len(num(r)) for r in data['upcoming']])
     next_list=[f'{i}. {num(r):>{number_width}} · {r["category"]:<9}' for i,r in enumerate(data['upcoming'],1)] or ['Belum ada kandidat']
     cards.append(('PERKIRAAN ANTREAN SELANJUTNYA',next_list+['Seluruh Loket; bukan reservasi.']+(['Urutan terhambat / kontrol belum tersedia.'] if data['blocked'] else [])))
-    voice_cards=set()
+    pending_tts_cards=set()
     for r in rows:
         staff=[x for x in data['attendance'] if x['counter_id']==r['id'] and x['in_shift'] and x['assignment_status']=='TERJADWAL']
-        active=f'{num(r)} · {label(r["category"])} · {label(r["status"])}' if r['daily_number'] is not None else 'Belum ada pasien aktif'
-        # Metadata presentasi saja: tidak menambah label status atau event voice.
-        # DIPROSES mencakup sintesis dan pemutaran, bukan selalu suara yang terdengar.
-        if (r['daily_number'] is not None and r['status']=='DIPANGGIL'
-                and r['service_date']==data['day'] and r.get('voice_state')=='DIPROSES'):
-            voice_cards.add(len(cards))
-        if r['service_date'] and r['service_date']!=data['day']: active+=' · KLAIM TANGGAL LAMA '+date_label(r['service_date'])
-        cards.append((r['name'],[active,'Fasilitas '+('aktif' if r['is_active'] else 'nonaktif')]+([duty_line(x) for x in staff] or ['Tidak ada penugasan pada shift berlangsung.'])))
+        if r['daily_number'] is not None:
+            substatus, pending = loket_substatus(r, data['day'])
+            active=f'{num(r)} · {label(r["category"])} · {label(r["status"])} · {substatus}'
+            if pending:
+                pending_tts_cards.add(len(cards))
+        else:
+            active='Belum ada pasien aktif'
+        notes=['Fasilitas '+('aktif' if r['is_active'] else 'nonaktif')]
+        if r.get('service_date') and r['service_date']!=data['day']:
+            notes.append('KLAIM TANGGAL LAMA '+date_label(r['service_date']))
+        notes.extend([duty_line(x) for x in staff] or ['Tidak ada penugasan pada shift berlangsung.'])
+        cards.append((r['name'],[active,*notes]))
     return Page('MONITORING SELURUH LOKET',cards=cards,choices=choices+[BACK],metrics={**counts,'Ditangguhkan':suspended},empty=not rows,
                 card_bands=[(0,),(1,)]+([tuple(range(2,len(cards)))] if rows else []),
                 card_metrics={0:[('REGULER',counts['REGULER'],'class:number'),('PRIORITAS',counts['PRIORITAS'],'class:warning'),('Ditangguhkan',suspended,'class:muted')]},pagination=info,card_kinds={1:'queue',**{i:'status' for i in range(2,len(cards))}},
-                voice_cards=voice_cards,breadcrumb='Admin / Monitoring Pelayanan')
+                # Gunakan event animasi yang sudah dimiliki AdminWorkspace lama.
+                # Renderer memilih titik TTS (bukan gelombang playback) dari substatus.
+                voice_cards=pending_tts_cards,breadcrumb='Admin / Monitoring Pelayanan')
 
 
 def poli_page(data,index):

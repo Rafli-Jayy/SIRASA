@@ -1,4 +1,4 @@
-"""ADMIN-VOICE-002: hanya visual gelombang dan warna status Loket."""
+"""ADMIN-VOICE-002/V2: status TTS tidak boleh mengaku PLAYING hanya dari DIPROSES."""
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -18,14 +18,14 @@ def snapshot(*, status='DIPANGGIL', voice_state='DIPROSES', number=2, day=DAY):
              daily_number=number, category='REGULER', service_date=day)])
 
 
-@pytest.mark.parametrize('voice_state,animated', [
-    ('MENUNGGU',False), ('DIPROSES',True), ('DIPUTAR',False),
+@pytest.mark.parametrize('voice_state,pending', [
+    ('MENUNGGU',True), ('DIPROSES',True), ('DIPUTAR',False),
     ('GAGAL',False), ('DILEWATI',False), (None,False),
 ])
-def test_no_extra_status_text_only_voice_visual_metadata(voice_state, animated):
+def test_voice_pending_is_not_playback(voice_state, pending):
     page=loket_page(snapshot(voice_state=voice_state),0)
-    assert page.cards[2][1][0]=='002 · REGULER · DIPANGGIL'
-    assert (2 in page.voice_cards)==animated
+    assert page.cards[2][1][0].startswith('002 · REGULER · DIPANGGIL · ')
+    assert (2 in page.voice_cards)==pending  # Event animasi TTS: renderer menggambar titik, bukan waveform.
     assert page.card_kinds[2]=='status'
 
 
@@ -35,7 +35,8 @@ def test_no_extra_status_text_only_voice_visual_metadata(voice_state, animated):
     {'number':None,'status':None,'voice_state':'DIPROSES'},
 ])
 def test_no_voice_animation_for_inactive_claims(kwargs):
-    assert not loket_page(snapshot(**kwargs),0).voice_cards
+    page=loket_page(snapshot(**kwargs),0)
+    assert not page.voice_cards
 
 
 def test_status_colors_and_wave_use_existing_theme_classes():
