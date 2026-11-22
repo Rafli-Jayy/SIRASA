@@ -21,6 +21,7 @@ from prompt_toolkit.utils import get_cwidth
 from .ui_theme import STYLE, ActionButton
 from .animations import Motion, WAVES, FRAME_SECONDS
 from .auth_workspace import safe_text
+from ..realtime import ChangeSignal, listen_changes
 from .admin_components import clip, pad, wrap_cells, make_card, equal_height, table_columns, value_style, metric_card, compact_metric_card, calendar_card
 
 
@@ -72,6 +73,7 @@ class AdminWorkspace:
     def __init__(self, user, *, input=None, output=None, interval=1.5, motion_enabled=None):
         self.user = safe_text(user)
         self.interval = interval
+        self._realtime = ChangeSignal()
         if motion_enabled is None:
             motion_enabled = os.getenv('SIRASA_NO_MOTION','').lower().strip() not in ('1','true','yes')
         self.motion = Motion(enabled=motion_enabled)
@@ -467,10 +469,11 @@ class AdminWorkspace:
         self.app.layout.focus(self.control)
         self.app.invalidate()
         async def poll():
+            seen = self._realtime.version
             while True:
                 # Khusus monitoring Loket: tangkap event voice yang cepat selesai.
                 delay=min(self.interval,1.0) if self.page.title=='MONITORING SELURUH LOKET' else self.interval
-                await asyncio.sleep(delay)
+                seen = await self._realtime.wait(seen, delay)
                 updated=await asyncio.to_thread(load)
                 if self.mode!='menu': return
                 previous=self.page
@@ -573,5 +576,6 @@ class AdminWorkspace:
                 await asyncio.sleep(.1)
         def start():
             self.app.create_background_task(flow())
+            self.app.create_background_task(listen_changes(self._realtime))
             if self.motion.enabled: self.app.create_background_task(animate())
         return self.app.run(pre_run=start)

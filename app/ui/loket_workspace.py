@@ -23,6 +23,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.data_structures import Point
 from ..services.voice_launcher_service import local_status
 from ..services.voice_call_service import speaker_label
+from ..realtime import ChangeSignal, listen_changes
 from .animations import Motion, FRAME_SECONDS, INTRO_SECONDS, LOGO_REVEAL_SECONDS, LOGO, number_art, reveal, WAVES
 
 from .ui_theme import STYLE, ActionButton
@@ -375,6 +376,7 @@ class Workspace:
         self.location = 'LOKET'
         self.shift = ''
         self.interval = interval
+        self._realtime = ChangeSignal()
         self.title = 'Loket'
         self.footer = ''
         self.state = None
@@ -580,9 +582,10 @@ class Workspace:
         self.app.invalidate()
 
         async def poll():
+            seen = self._realtime.version
             while True:
                 delay = voice_refresh_delay(self.state.page if self.state else None, self.interval)
-                await asyncio.sleep(delay)
+                seen = await self._realtime.wait(seen, delay)
                 updated = await asyncio.to_thread(load)
                 if self.mode != 'menu':
                     return
@@ -730,5 +733,6 @@ class Workspace:
             if self.motion.enabled or local_status() is not None:
                 self.app.create_background_task(animate())
             self.app.create_background_task(flow())
+            self.app.create_background_task(listen_changes(self._realtime))
 
         return self.app.run(pre_run=start)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Any
+from ..realtime import publish_change
 
 
 _DUTIES = """
@@ -345,3 +346,4 @@ def log_action(connection, user_id: int, action: str, entity: str,
         cur.execute("INSERT INTO sirasa.activity_logs "
                     "(actor_user_id,action,entity_name,entity_id,reason) "
                     "VALUES (%s,%s,%s,%s,%s)", (user_id,action,entity,entity_id,reason))
+    publish_change(connection, 'POLI')

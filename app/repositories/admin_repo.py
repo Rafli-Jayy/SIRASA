@@ -5,6 +5,7 @@ UI mengumpulkan input, service memvalidasi, repository menjalankan SQL.
 from __future__ import annotations
 
 from typing import Any
+from ..realtime import publish_change
 
 
 _LIST_QUERIES = {
@@ -180,3 +181,4 @@ def log_action(connection, user_id: int, action: str, entity_name: str,
             (actor_user_id, action, entity_name, entity_id, reason)
             VALUES (%s,%s,%s,%s,%s)""",
             (user_id, action, entity_name, entity_id, reason))
+    publish_change(connection, 'ADMIN')
