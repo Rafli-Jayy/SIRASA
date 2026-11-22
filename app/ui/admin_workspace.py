@@ -69,7 +69,7 @@ class Page:
 
 
 class AdminWorkspace:
-    def __init__(self, user, *, input=None, output=None, interval=5, motion_enabled=None):
+    def __init__(self, user, *, input=None, output=None, interval=1.5, motion_enabled=None):
         self.user = safe_text(user)
         self.interval = interval
         if motion_enabled is None:
@@ -473,10 +473,19 @@ class AdminWorkspace:
                 await asyncio.sleep(delay)
                 updated=await asyncio.to_thread(load)
                 if self.mode!='menu': return
-                key=self.page.choices[self.index][0] if self.page.choices else None
-                if not updated.error and not self.page.error:
-                    self.motion.observe(self.page.metrics,updated.metrics)
-                    changed={i for i,(old,new) in enumerate(zip(self.page.cards,updated.cards)) if old!=new or self.page.card_metrics.get(i)!=updated.card_metrics.get(i)}
+                previous=self.page
+                # Tetap baca snapshot untuk memvalidasi state, tetapi render hanya
+                # bila konten halaman berubah. Render animasi diurus loop motion.
+                page_changed=updated!=previous
+                if not page_changed:
+                    continue
+                key=previous.choices[self.index][0] if previous.choices else None
+                if not updated.error and not previous.error:
+                    self.motion.observe(previous.metrics,updated.metrics)
+                    changed={i for i in range(max(len(previous.cards),len(updated.cards)))
+                             if i>=len(previous.cards) or i>=len(updated.cards)
+                             or previous.cards[i]!=updated.cards[i]
+                             or previous.card_metrics.get(i)!=updated.card_metrics.get(i)}
                     if changed:
                         self.changed_cards=changed
                         self.change_until=monotonic()+2.0
