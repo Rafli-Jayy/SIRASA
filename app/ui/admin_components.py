@@ -53,7 +53,7 @@ def value_style(value):
     return ''
 
 
-def make_card(title, lines, width, *, kind='center', accent='class:rule', changed=False, phase=0, number_reveal=None):
+def make_card(title, lines, width, *, kind='center', accent='class:rule', changed=False, phase=0, number_reveal=None, voice_wave=None):
     """Baris berupa fragmen berwarna. Border terpisah dari teks."""
     inner=width-2; margin=2 if width>=12 else 1; available=max(1,inner-2*margin)
     rows=[]
@@ -80,7 +80,21 @@ def make_card(title, lines, width, *, kind='center', accent='class:rule', change
             rows.append([(accent,'│'),('', ' '*(margin+space//2)),('class:art',number[:cut]),('class:title',number[cut:]),('', ' '*(margin+space-space//2)),(accent,'│')])
         else:line(number,'class:art')
         line(parts[1] if active and len(parts)>1 else '—', 'class:warning' if active and len(parts)>1 and parts[1]=='PRIORITAS' else 'class:number')
-        line(parts[2] if active and len(parts)>2 else first,'class:muted')
+        state=parts[2] if active and len(parts)>2 else first
+        state_style='class:warning' if active and state=='DIPANGGIL' else 'class:success' if active and state=='DILAYANI' else 'class:muted'
+        # Nomor/status tetap. Gelombang cyan hanya pelengkap visual, tanpa label baru.
+        if active and state=='DIPANGGIL' and voice_wave:
+            contents=state+'  '+voice_wave
+            if get_cwidth(contents)<=available:
+                left=(available-get_cwidth(contents))//2
+                right=available-get_cwidth(contents)-left
+                rows.append([(accent,'│'),('', ' '*(margin+left)),
+                             (state_style,state),('', '  '),('class:number',voice_wave),
+                             ('', ' '*(right+margin)),(accent,'│')])
+            else:
+                line(state,state_style)
+                line(voice_wave,'class:number')
+        else:line(state,state_style)
         rows.append([(accent,'├'+'─'*inner+'┤')])
         for text in remaining:
             for part in wrap_cells(text,available):line(part,value_style(text.rsplit(' · ',1)[-1]) or ('class:success' if text=='Fasilitas aktif' else 'class:error' if text=='Fasilitas nonaktif' else ''))

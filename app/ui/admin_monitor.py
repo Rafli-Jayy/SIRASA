@@ -77,14 +77,21 @@ def loket_page(data,index):
     number_width=max([3]+[len(num(r)) for r in data['upcoming']])
     next_list=[f'{i}. {num(r):>{number_width}} · {r["category"]:<9}' for i,r in enumerate(data['upcoming'],1)] or ['Belum ada kandidat']
     cards.append(('PERKIRAAN ANTREAN SELANJUTNYA',next_list+['Seluruh Loket; bukan reservasi.']+(['Urutan terhambat / kontrol belum tersedia.'] if data['blocked'] else [])))
+    voice_cards=set()
     for r in rows:
         staff=[x for x in data['attendance'] if x['counter_id']==r['id'] and x['in_shift'] and x['assignment_status']=='TERJADWAL']
         active=f'{num(r)} · {label(r["category"])} · {label(r["status"])}' if r['daily_number'] is not None else 'Belum ada pasien aktif'
+        # Metadata presentasi saja: tidak menambah label status atau event voice.
+        # DIPROSES mencakup sintesis dan pemutaran, bukan selalu suara yang terdengar.
+        if (r['daily_number'] is not None and r['status']=='DIPANGGIL'
+                and r['service_date']==data['day'] and r.get('voice_state')=='DIPROSES'):
+            voice_cards.add(len(cards))
         if r['service_date'] and r['service_date']!=data['day']: active+=' · KLAIM TANGGAL LAMA '+date_label(r['service_date'])
         cards.append((r['name'],[active,'Fasilitas '+('aktif' if r['is_active'] else 'nonaktif')]+([duty_line(x) for x in staff] or ['Tidak ada penugasan pada shift berlangsung.'])))
     return Page('MONITORING SELURUH LOKET',cards=cards,choices=choices+[BACK],metrics={**counts,'Ditangguhkan':suspended},empty=not rows,
                 card_bands=[(0,),(1,)]+([tuple(range(2,len(cards)))] if rows else []),
-                card_metrics={0:[('REGULER',counts['REGULER'],'class:number'),('PRIORITAS',counts['PRIORITAS'],'class:warning'),('Ditangguhkan',suspended,'class:muted')]},pagination=info,card_kinds={1:'queue',**{i:'status' for i in range(2,len(cards))}},breadcrumb='Admin / Monitoring Pelayanan')
+                card_metrics={0:[('REGULER',counts['REGULER'],'class:number'),('PRIORITAS',counts['PRIORITAS'],'class:warning'),('Ditangguhkan',suspended,'class:muted')]},pagination=info,card_kinds={1:'queue',**{i:'status' for i in range(2,len(cards))}},
+                voice_cards=voice_cards,breadcrumb='Admin / Monitoring Pelayanan')
 
 
 def poli_page(data,index):

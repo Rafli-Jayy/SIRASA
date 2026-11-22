@@ -19,7 +19,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.widgets import Frame, RadioList, TextArea
 from prompt_toolkit.utils import get_cwidth
 from .ui_theme import STYLE, ActionButton
-from .animations import Motion
+from .animations import Motion, WAVES, FRAME_SECONDS
 from .auth_workspace import safe_text
 from .admin_components import clip, pad, wrap_cells, make_card, equal_height, table_columns, value_style, metric_card, compact_metric_card, calendar_card
 
@@ -64,6 +64,7 @@ class Page:
     pagination: str = ''
     compact: bool = False
     pinned: bool = False
+    voice_cards: set[int] = field(default_factory=set)
 
 
 
@@ -278,6 +279,9 @@ class AdminWorkspace:
                         elif title in ('DAFTAR DATA','INFORMASI') or title.startswith('RIWAYAT ·'):
                             card_width=widths[pos]=min(card_width,70 if title=='INFORMASI' else 60)
                     kind=kinds.get(n,'info' if title=='INFORMASI' else 'center')
+                    # Voice hanya memengaruhi render; status DIPANGGIL tidak diubah.
+                    voice_wave=(WAVES[int(now/FRAME_SECONDS) % len(WAVES)]
+                                if self.motion.enabled else WAVES[0]) if n in self.page.voice_cards else None
                     changed=self.motion.enabled and now<self.change_until and n in self.changed_cards
                     accent='class:number' if changed else 'class:success' if kind=='feedback' else 'class:rule'
                     phase=max(0,min(1,1-(self.change_until-now)/2)) if changed else 0
@@ -293,7 +297,7 @@ class AdminWorkspace:
                     elif kind=='calendar':
                         rendered.append(calendar_card(title,lines,card_width,accent=accent))
                     else:
-                        rendered.append(make_card(title,lines,card_width,kind=kind,accent=accent,changed=changed,phase=phase,number_reveal=reveal))
+                        rendered.append(make_card(title,lines,card_width,kind=kind,accent=accent,changed=changed,phase=phase,number_reveal=reveal,voice_wave=voice_wave))
                     accents.append(accent)
                 height=max(map(len,rendered))
                 rendered=[equal_height(r,height,w,a) for r,w,a in zip(rendered,widths,accents)]
@@ -464,7 +468,9 @@ class AdminWorkspace:
         self.app.invalidate()
         async def poll():
             while True:
-                await asyncio.sleep(self.interval)
+                # Khusus monitoring Loket: tangkap event voice yang cepat selesai.
+                delay=min(self.interval,1.0) if self.page.title=='MONITORING SELURUH LOKET' else self.interval
+                await asyncio.sleep(delay)
                 updated=await asyncio.to_thread(load)
                 if self.mode!='menu': return
                 key=self.page.choices[self.index][0] if self.page.choices else None
@@ -550,7 +556,9 @@ class AdminWorkspace:
         async def animate():
             prev=None
             while True:
-                key=(self.motion.confirm_glyph(),tuple(self.motion.active_deltas().items()),self.motion.live_pulse(),self.motion.idle_mark() if self.mode=='menu' and (self.page.empty or any(self.page.card_kinds.get(i)=='status' and lines and lines[0]=='Belum ada pasien aktif' for i,(_,lines) in enumerate(self.page.cards))) else '',monotonic()<self.error_until if self.mode=='form' else False,int(max(0,self.change_until-monotonic())*10) if self.mode=='menu' else 0)
+                calling=self.mode=='menu' and bool(self.page.voice_cards)
+                voice_wave=WAVES[int(monotonic()/FRAME_SECONDS) % len(WAVES)] if calling else ''
+                key=(self.motion.confirm_glyph(),tuple(self.motion.active_deltas().items()),self.motion.live_pulse(),self.motion.idle_mark() if self.mode=='menu' and (self.page.empty or any(self.page.card_kinds.get(i)=='status' and lines and lines[0]=='Belum ada pasien aktif' for i,(_,lines) in enumerate(self.page.cards))) else '',monotonic()<self.error_until if self.mode=='form' else False,int(max(0,self.change_until-monotonic())*10) if self.mode=='menu' else 0,voice_wave)
                 if key!=prev:
                     self.app.invalidate();prev=key
                 await asyncio.sleep(.1)

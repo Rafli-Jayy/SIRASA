@@ -61,13 +61,23 @@ def totals(connection, day):
 
 def loket(connection, day):
     counters = fetch(connection, """
-        SELECT c.id,c.name,c.is_active,q.status,t.daily_number,t.category,t.service_date
+        SELECT c.id,c.name,c.is_active,q.status,t.daily_number,t.category,t.service_date,
+               voice.state AS voice_state
         FROM sirasa.counters c
         LEFT JOIN sirasa.queue_entries q ON q.claimed_counter_id=c.id AND q.stage='LOKET'
             AND q.status IN ('DIPANGGIL','DILAYANI')
         LEFT JOIN sirasa.tickets t ON t.id=q.ticket_id
+        LEFT JOIN LATERAL (
+            SELECT te.state
+            FROM sirasa.call_events ce
+            LEFT JOIN sirasa.tts_events te ON te.call_event_id=ce.id
+            WHERE ce.queue_entry_id=q.id AND ce.counter_id=c.id
+              AND ce.cycle_number=q.call_cycles
+              AND q.status='DIPANGGIL' AND t.service_date=%s
+            ORDER BY ce.id DESC,te.id DESC LIMIT 1
+        ) voice ON TRUE
         ORDER BY c.code,c.id
-    """)  # Klaim dari tanggal lama tetap terlihat, dengan tanda khusus pada UI.
+    """, (day,))  # Klaim tanggal lama tetap terlihat; voice hanya untuk panggilan hari ini.
     groups = fetch(connection, """
         SELECT t.category,q.status,count(*) AS count
         FROM sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id
