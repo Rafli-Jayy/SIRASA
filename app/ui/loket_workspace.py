@@ -313,6 +313,34 @@ class Page:
     speaker: dict | None = None  # snapshot pusat, bukan status subprocess lokal
 
 
+# Sinkronisasi visual: label di bawah berasal dari call_label(service),
+# bukan dari tebakan berdasarkan waktu pemutaran audio.
+_VOICE_TRANSIENT = frozenset((
+    'Menunggu giliran suara', 'Menyiapkan audio',
+    'Status audio belum pasti', 'Pengumuman sedang diputar',
+))
+_VOICE_FAST_POLL = 0.35  # Hanya ketika panggilan belum mencapai status akhir.
+
+
+def voice_refresh_delay(page: Page | None, normal_interval: float) -> float:
+    """Polling singkat hanya selama fase audio masih berubah."""
+    if page is not None and any(
+        style.startswith('voice:') and text in _VOICE_TRANSIENT
+        for style, text in page.lines
+    ):
+        return min(normal_interval, _VOICE_FAST_POLL)
+    return normal_interval
+
+
+def _visible_page_state(page: Page) -> tuple:
+    """Bedakan perubahan tampilan dari metadata read-only internal."""
+    speaker = page.speaker
+    if speaker is None and isinstance(page.data, dict):
+        speaker = page.data.get('speaker')
+    return (page.title, page.lines, page.choices, page.context,
+            page.notice, page.failed, speaker)
+
+
 class MenuState:
     def __init__(self, page: Page):
         self.page = page
@@ -339,7 +367,7 @@ class MenuState:
 
 
 class Workspace:
-    def __init__(self, user: str, *, input=None, output=None, interval=3.0, motion_enabled=None):
+    def __init__(self, user: str, *, input=None, output=None, interval=1.0, motion_enabled=None):
         self.user = user
         if motion_enabled is None:
             motion_enabled = os.getenv("SIRASA_NO_MOTION", "").strip().lower() not in ("1", "true", "yes")
@@ -553,11 +581,13 @@ class Workspace:
 
         async def poll():
             while True:
-                await asyncio.sleep(self.interval)
+                delay = voice_refresh_delay(self.state.page if self.state else None, self.interval)
+                await asyncio.sleep(delay)
                 updated = await asyncio.to_thread(load)
                 if self.mode != 'menu':
                     return
                 previous = self.state.page
+                visible_changed = _visible_page_state(previous) != _visible_page_state(updated)
                 if not previous.failed and not updated.failed and previous.title == updated.title:
                     self.motion.observe(metric_values(previous.lines), metric_values(updated.lines))
                 else:
@@ -570,11 +600,12 @@ class Workspace:
                     self.motion.dashboard_observe(old_sig[0] != new_sig[0], old_sig[1] != new_sig[1])
                 elif new_sig is None or previous.context != updated.context:
                     self.motion.dashboard_at = None
-                if not updated.failed:
+                if visible_changed and not updated.failed:
                     self.motion.synced()
                 self.state.update(updated)
                 self.title = updated.title
-                self.app.invalidate()
+                if visible_changed:
+                    self.app.invalidate()
 
         task = asyncio.create_task(poll()) if load else None
         if task:
@@ -681,9 +712,14 @@ class Workspace:
             previous = None
             while True:
                 idle = queue_idle_state(self.state.page.lines) if self.state is not None else ""
-                key = (self.motion.frame_key(self.mode, empty=idle=="empty", ready=idle=="ready"), self.motion.spinner() if self.processing else '',
-                       int(self.motion.clock()/FRAME_SECONDS) if self.motion.enabled and self.state is not None
-                       and any(s.startswith('voice:') for s,_ in self.state.page.lines) else None)
+                voice = next((v for s, v in self.state.page.lines if s.startswith('voice:')), None) if self.state else None
+                # Gelombang 10 fps hanya ketika status PLAYING benar-benar terkonfirmasi.
+                # Status menunggu/sintesis cukup memakai animasi titik yang lebih ringan.
+                voice_frame = (int(self.motion.clock()/FRAME_SECONDS) if voice == 'Pengumuman sedang diputar'
+                               else int(self.motion.clock()/.25) if voice in _VOICE_TRANSIENT
+                               else None) if self.motion.enabled else None
+                key = (self.motion.frame_key(self.mode, empty=idle=="empty", ready=idle=="ready"),
+                       self.motion.spinner() if self.processing else '', voice_frame)
                 if key != previous:
                     self.app.invalidate()
                     previous = key
