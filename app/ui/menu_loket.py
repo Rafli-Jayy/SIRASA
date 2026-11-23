@@ -12,12 +12,13 @@ from ..config import ConfigurationError
 from ..db import DatabaseConnectionError, DatabaseDependencyError, PsycopgError
 from ..session import UserSession
 from ..services import loket_service as loket
+from ..services import checkout_service as checkout
 from ..services.voice_call_service import call_label
 from ..utils.formatters import date_label, time_label
 from ..utils.permissions import AccessDenied
 from .loket_workspace import Choice, Page, Workspace, card_lines, metric_lines
 
-ERRORS = (loket.LoketValidationError, ConfigurationError, DatabaseConnectionError,
+ERRORS = (loket.LoketValidationError, checkout.CheckoutValidationError, ConfigurationError, DatabaseConnectionError,
           DatabaseDependencyError, PsycopgError, AccessDenied)
 BACK = Choice('Kembali ke Dashboard Loket', 'back')
 LOGOUT = Choice('Logout', 'logout')
@@ -482,6 +483,31 @@ class LoketController:
             except ERRORS as exc:
                 notice, failed = message(exc), True
 
+    async def check_out_selected(self, assignment_id):
+        if not await self.confirm('Konfirmasi Check-out',
+                                  card_lines('SELESAI BERTUGAS', [line('Check-out final untuk penugasan ini.'),
+                                      line('Pekerjaan aktif harus diselesaikan dahulu.', 'warning')]),
+                                  'Yakin selesai bertugas?'):
+            return False
+        await self.read(checkout.check_out, assignment_id)
+        await self.view.menu(Page('Check-out Berhasil',
+            card_lines('KEHADIRAN', [line('Check-out berhasil dicatat.', 'success')]), [BACK]))
+        return True
+
+    async def remind_old_open(self):
+        # Satu kali saat login; tidak otomatis melakukan check-out saat refresh.
+        rows = await self.read(checkout.pending)
+        today = datetime.now(WIB).date()
+        old = [r for r in rows if r['work_date'] < today]
+        if not old:
+            return
+        choices = [Choice(f"{r['work_date']} · {r['location']} · {r['shift_name']}", r['assignment_id']) for r in old]
+        action, _ = await self.view.menu(Page('Pengingat Check-out',
+            card_lines('KEHADIRAN BELUM DITUTUP', [line('Ada shift sebelumnya yang belum check-out.', 'warning')]),
+            choices + [Choice('Nanti / Kembali', 'back')]))
+        if isinstance(action, int):
+            await self.check_out_selected(action)
+
     async def duty_gate(self, duty, multiple):
         def load():
             latest = self.current_duty()
@@ -490,6 +516,8 @@ class LoketController:
                 choices.append(Choice('Ya, Check-in / Mulai bertugas', 'checkin'))
             elif latest and latest.can_work:
                 choices.append(Choice('Masuk Dashboard', 'recheck'))
+            if latest and latest.attendance_id is not None and not latest.checked_out:
+                choices.append(Choice('Selesai Bertugas / Check-out', 'checkout'))
             if multiple or latest is None:
                 choices.append(Choice('Pilih penugasan lain', 'switch'))
             choices.append(LOGOUT)
@@ -497,6 +525,9 @@ class LoketController:
                         duty_lines(latest) if latest else [line('Penugasan tidak tersedia.')],
                         choices, (latest.assignment_id, duty_status(latest)) if latest else None, latest)
         action, latest = await self.live('Status Penugasan', load, exit_choice=LOGOUT)
+        if action == 'checkout' and latest:
+            await self.check_out_selected(latest.assignment_id)
+            return 'recheck'
         if action == 'checkin' and latest and latest.can_check_in:
             await self.read(loket.check_in, latest.assignment_id)
             return 'recheck'
@@ -518,16 +549,24 @@ class LoketController:
             def shift():
                 d, totals = loket.duty_details(self.session, self.selected_id)
                 choices = []
+                if d.attendance_id is not None and not d.checked_out:
+                    choices.append(Choice('Selesai Bertugas / Check-out', 'checkout'))
                 if multiple:
                     choices.append(Choice('Ganti lokasi penugasan', 'switch'))
                 return Page('03 / Shift & Penugasan', shift_lines(self.session, d, totals),
                             choices + [BACK], d.assignment_id if d else None, d)
             result, _ = await self.live('03 / Shift & Penugasan', shift)
+            if result == 'checkout':
+                await self.check_out_selected(self.selected_id)
             if result == 'switch':
                 self.selected_id = None
         return action
 
     async def run(self):
+        try:
+            await self.remind_old_open()
+        except ERRORS as exc:
+            await self.view.menu(Page('Pengingat Check-out', [line(message(exc), 'warning')], [BACK]))
         while True:
             try:
                 duties = await self.read(loket.list_duties)

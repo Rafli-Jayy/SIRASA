@@ -19,6 +19,8 @@ from ..config import ConfigurationError
 from ..db import DatabaseConnectionError, DatabaseDependencyError, PsycopgError
 from ..session import UserSession
 from ..services import poli_service as service
+from ..services import checkout_service as checkout
+from datetime import datetime, timedelta, timezone
 from ..utils.formatters import time_label
 from ..utils.permissions import AccessDenied
 from ..services.voice_call_service import speaker_label, call_label
@@ -277,6 +279,8 @@ def _pilihan_menu(duty: service.PoliDuty, info: dict) -> list:
         ):
             options.append(questionary.Choice("Panggil nomor berikutnya", value="call"))
         options.append(questionary.Choice("Aktifkan antrean tertunda", value="reactivate"))
+    if duty.attendance_id is not None and not duty.checked_out:
+        options.append(questionary.Choice("Selesai Bertugas / Check-out", value="checkout"))
     options.extend([
         questionary.Choice("Tampilkan layar antrean publik", value="public"),
         questionary.Choice("Segarkan data", value="refresh"),
@@ -293,6 +297,12 @@ def _jalankan_aksi_menu(action: str, session: UserSession,
                       else "\n[dim]Petugas sudah check-in.[/dim]")
         pause()
         return "refresh"
+    if action == "checkout":
+        if _confirm('Check-out final? Panggilan aktif Anda harus diselesaikan dahulu.'):
+            checkout.check_out(session, duty.assignment_id)
+            console.print('[green]Check-out berhasil dicatat.[/green]')
+            pause()
+        return 'refresh'
     if action == "call":
         _call_next(session, duty)
     elif action == "public":
@@ -415,6 +425,21 @@ def _menu(session: UserSession, duty: service.PoliDuty, bisa_ganti: bool = False
 
 def run_poli_dashboard(session: UserSession) -> None:
     """Satu loop kerja, Poli tetap dipilih kecuali petugas meminta pindah."""
+    try:
+        old = [r for r in checkout.pending(session) if r['work_date'] < datetime.now(timezone(timedelta(hours=7))).date()]
+        if old:
+            choices = [questionary.Choice(
+                f"{r['work_date']} · {r['location']} · {r['shift_name']}", value=r['assignment_id'])
+                for r in old]
+            choices.append(questionary.Choice('Nanti / Kembali', value=None))
+            selected = _choose('Pengingat: ada shift lama belum check-out:', choices)
+            if selected is not None and _confirm('Check-out final untuk shift ini?'):
+                checkout.check_out(session, selected)
+                console.print('[green]Check-out berhasil dicatat.[/green]')
+                pause()
+    except (checkout.CheckoutValidationError, AccessDenied, PsycopgError,
+            DatabaseConnectionError, DatabaseDependencyError, ConfigurationError) as exc:
+        _error(exc)
     selected_id: int | None = None
     while True:
         try:
@@ -447,6 +472,7 @@ def run_poli_dashboard(session: UserSession) -> None:
             return
         except (
             service.PoliValidationError,
+            checkout.CheckoutValidationError,
             DatabaseConnectionError,
             DatabaseDependencyError,
             ConfigurationError,

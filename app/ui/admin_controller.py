@@ -16,6 +16,7 @@ from prompt_toolkit.utils import get_cwidth
 from .menu_admin import LABELS, _record_label, _db_error_message
 from . import admin_monitor, admin_dashboards
 from .admin_schedule import ScheduleController
+from .admin_auto_schedule import AutoScheduleController
 
 ERRORS=(admin.AdminValidationError, PasswordPolicyError, CryptoDependencyError,
         ConfigurationError, DatabaseDependencyError, DatabaseConnectionError, PsycopgError)
@@ -104,10 +105,19 @@ class AdminController:
         title,kinds=GROUPS[key]
         while True:
             choices=[(k,'Kelola '+LABELS[k]) for k in kinds]
-            if key=='schedules':choices += [('generate','Generate Penugasan'),('sessions','Sesi Pelayanan Poli')]
+            if key=='schedules':
+                choices = [
+                    ('auto_schedule', '01  Buat Jadwal Otomatis'),
+                    *choices,
+                    ('generate', 'Generate dari Jadwal Mingguan (lama)'),
+                    ('sessions', 'Sesi Pelayanan Poli'),
+                ]
             kind=await self.view.menu(await asyncio.to_thread(self.context_page,key,title.upper(),choices+[BACK]))
             if kind in (None,'back'): return
-            if kind=='generate': await ScheduleController(self).generate()
+            if kind == 'auto_schedule':
+                await AutoScheduleController(self).run()
+            elif kind == 'generate':
+                await ScheduleController(self).generate()
             elif kind=='sessions': await ScheduleController(self).sessions()
             else: await self.manage(kind)
 
