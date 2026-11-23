@@ -91,6 +91,12 @@ def loket_substatus(row, day):
     if row.get('status') != 'DIPANGGIL':
         return 'Status pelayanan belum terverifikasi', False
     state = row.get('voice_state')
+    # Playback hanya terkonfirmasi jika speaker heartbeat fresh dan
+    # event_id sama (validasi dilakukan di admin_monitor_service).
+    if state == 'DIPROSES' and row.get('voice_phase') == 'PLAYING':
+        return 'Pengumuman sedang diputar', True
+    if state == 'DIPROSES' and row.get('voice_phase') == 'SYNTHESIZING':
+        return 'Menyiapkan audio', True
     labels = {
         'MENUNGGU': ('Menunggu giliran pengumuman suara', True),
         'DIPROSES': ('Audio sedang diproses · fase belum pasti', True),
@@ -99,6 +105,40 @@ def loket_substatus(row, day):
         'DILEWATI': ('Pengumuman suara dilewati', False),
     }
     return labels.get(state, ('Status suara tidak terverifikasi', False))
+
+
+def loket_live_activity(row, now, day):
+    """Teks operasional memakai timestamp DB, bukan status form/keyboard.
+
+    Penghitungan durasi dimulai dari event panggilan/pendaftaran yang tersimpan.
+    Waktu tidak diketahui -> tetap menampilkan tanda —, bukan asumsi.
+    """
+    status = row.get('status')
+    if row.get('daily_number') is None:
+        return ['Aktivitas: Belum ada nomor aktif', 'Durasi: —']
+    if row.get('service_date') not in (None, day):
+        return ['Aktivitas: Klaim tanggal lama', 'Durasi: —']
+    if status == 'DILAYANI':
+        start = row.get('registration_started_at')
+        action = 'Mulai daftar' if start is not None else 'Waktu mulai daftar tidak tersedia'
+    elif status == 'DIPANGGIL':
+        start = row.get('last_called_at')
+        call = row.get('last_call_type')
+        action = ('Panggilan ulang' if call == 'ULANG' else
+                  'Panggilan awal' if call == 'AWAL' else
+                  'Panggilan tercatat') if start is not None else 'Waktu panggilan tidak tersedia'
+    else:
+        return ['Aktivitas: Status belum terverifikasi', 'Durasi: —']
+    time = start.strftime('%H:%M:%S') + ' WIB' if start is not None else '—'
+    exact = loket_duration_since(now, start) if now is not None else '—'
+    if exact == '—':
+        duration = '—'
+    else:
+        # Dashboard dibulatkan ke menit agar highlight tidak terulang tiap detik.
+        hh, mm, _ = (int(part) for part in exact.split(':'))
+        minutes = hh * 60 + mm
+        duration = f'{minutes} menit' if minutes else '<1 menit'
+    return [f'Aktivitas: {action} · {time}', f'Durasi: {duration}']
 
 
 def page_slice(rows,index,size=2):
@@ -117,27 +157,61 @@ def loket_page(data,index):
     number_width=max([3]+[len(num(r)) for r in data['upcoming']])
     next_list=[f'{i}. {num(r):>{number_width}} · {r["category"]:<9}' for i,r in enumerate(data['upcoming'],1)] or ['Belum ada kandidat']
     cards.append(('PERKIRAAN ANTREAN SELANJUTNYA',next_list+['Seluruh Loket; bukan reservasi.']+(['Urutan terhambat / kontrol belum tersedia.'] if data['blocked'] else [])))
-    pending_tts_cards=set()
+    # Hasil pelayanan ditampilkan singkat hanya dari event database terverifikasi.
+    # Klaim aktif tetap lebih penting daripada hasil nomor sebelumnya.
+    results = {r['counter_id']: r for r in data.get('recent_results', [])}
+    result_labels = {
+        'BERHASIL': 'PENDAFTARAN BERHASIL',
+        'DIBATALKAN': 'PENDAFTARAN DIBATALKAN',
+        'KAPASITAS': 'PENDAFTARAN GAGAL',
+        'DIKEMBALIKAN': 'ANTREAN DIKEMBALIKAN',
+        'DITANGGUHKAN': 'PASIEN DITANGGUHKAN',
+        'TIDAK_HADIR': 'TIDAK HADIR',
+    }
+    animated_loket_cards=set()
     for r in rows:
         staff=[x for x in data['attendance'] if x['counter_id']==r['id'] and x['in_shift'] and x['assignment_status']=='TERJADWAL']
         if r['daily_number'] is not None:
             substatus, pending = loket_substatus(r, data['day'])
             active=f'{num(r)} · {label(r["category"])} · {label(r["status"])} · {substatus}'
-            if pending:
-                pending_tts_cards.add(len(cards))
+            # TTS proses atau pendaftaran tetap bergerak; setelah audio
+            # DIPUTAR, hanya indikator MENUNGGU HADIR yang scanning.
+            # Tidak mengklaim speaker sedang PLAYING.
+            if (r.get('service_date') == data['day'] and
+                    ((r['status'] == 'DIPANGGIL' and
+                      (pending or substatus.startswith('✓ Audio selesai'))) or
+                     r['status'] == 'DILAYANI')):
+                animated_loket_cards.add(len(cards))
         else:
-            active='Belum ada pasien aktif'
-        notes=['Fasilitas '+('aktif' if r['is_active'] else 'nonaktif')]
+            event = results.get(r['id'])
+            result_label = result_labels.get(event.get('result_kind')) if event else None
+            if result_label and event.get('daily_number') is not None:
+                # HASIL hanya marker presentasi; tidak menulis status antrean.
+                active = (f'{int(event["daily_number"]):03d} · '
+                          f'{label(event["category"])} · HASIL · {result_label}')
+            else:
+                active='Belum ada pasien aktif'
+        notes=loket_live_activity(r, data.get('now'), data['day'])
+        # Metadata khusus renderer: jangan klaim SIAP jika petugas hanya
+        # terjadwal tetapi belum AKTIF atau fasilitas sedang nonaktif.
+        duty_ready = bool(r['is_active'] and any(
+            x.get('role') == 'LOKET' and x.get('state') == 'AKTIF'
+            and x.get('in_shift') and x.get('assignment_status') == 'TERJADWAL'
+            for x in staff))
+        notes.append('Kesiapan: SIAP' if duty_ready else 'Kesiapan: BELUM SIAP')
+        notes.append('Fasilitas '+('aktif' if r['is_active'] else 'nonaktif'))
         if r.get('service_date') and r['service_date']!=data['day']:
             notes.append('KLAIM TANGGAL LAMA '+date_label(r['service_date']))
         notes.extend([duty_line(x) for x in staff] or ['Tidak ada penugasan pada shift berlangsung.'])
         cards.append((r['name'],[active,*notes]))
-    return Page('MONITORING SELURUH LOKET',cards=cards,choices=choices+[BACK],metrics={**counts,'Ditangguhkan':suspended},empty=not rows,
+    detail_choices=[(('loket_detail',r['id']),'Rincian '+r['name']) for r in rows]
+    return Page('MONITORING SELURUH LOKET',cards=cards,choices=choices+detail_choices+[BACK],metrics={**counts,'Ditangguhkan':suspended},empty=not rows,
+                # Tetap tata letak original: ringkasan, estimasi, dua Loket.
                 card_bands=[(0,),(1,)]+([tuple(range(2,len(cards)))] if rows else []),
                 card_metrics={0:[('REGULER',counts['REGULER'],'class:number'),('PRIORITAS',counts['PRIORITAS'],'class:warning'),('Ditangguhkan',suspended,'class:muted')]},pagination=info,card_kinds={1:'queue',**{i:'status' for i in range(2,len(cards))}},
-                # Gunakan event animasi yang sudah dimiliki AdminWorkspace lama.
-                # Renderer memilih titik TTS (bukan gelombang playback) dari substatus.
-                voice_cards=pending_tts_cards,breadcrumb='Admin / Monitoring Pelayanan')
+                # Renderer workspace tetap memakai voice_cards untuk animasi,
+                # tanpa mengganti listener real-time 001C.
+                voice_cards=animated_loket_cards,breadcrumb='Admin / Monitoring Pelayanan')
 
 
 def poli_page(data,index):
@@ -158,7 +232,7 @@ def poli_page(data,index):
         cards.append(('KAPASITAS PER SESI', [f"{s['shift']} {time_label(s['start_time'])}–{time_label(s['end_time'])}: "+
                        (f"estimasi {s['slots']} slot" if s['slots'] is not None else 'tidak dihitung (sesi tidak berjalan/aktif)') for s in sessions] or ['Belum ada sesi hari ini.']))
         choices.insert(0,(('rooms',r['id']),'Rincian ruang dan petugas Poli'))
-    return Page('MONITORING POLI & KAPASITAS',cards=cards,choices=choices+[BACK],metrics=metrics,empty=not rows,card_metrics=card_metrics,pagination=info,card_bands=[(0,),(1,),(2,)] if rows else [],breadcrumb='Admin / Monitoring Pelayanan')
+    return Page('MONITORING POLI & KAPASITAS',cards=cards,choices=choices+[BACK],metrics=metrics,empty=not rows,card_metrics=card_metrics,pagination=info,card_bands=[(0,1),(2,)] if rows else [],breadcrumb='Admin / Monitoring Pelayanan')
 
 
 def room_page(data,clinic_id,index):
@@ -241,6 +315,72 @@ def history_details(kind,r):
     return details
 
 
+
+def loket_duration_since(now, started_at):
+    """Durasi berdasar timestamp DB; jangan mengarang waktu aksi UI."""
+    if started_at is None:
+        return '—'
+    seconds = int((now - started_at).total_seconds())
+    if seconds < 0:
+        return '—'
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f'{hours:02d}:{minutes:02d}:{secs:02d}'
+
+
+def loket_detail_page(data):
+    """Halaman detail read-only; aktivitas dari event DB, bukan status keyboard."""
+    counter, day, now = data['counter'], data['day'], data['now']
+    daily_number = num(counter)
+    status = counter.get('status')
+    old = counter.get('service_date') not in (None, day)
+    overview = [
+        'Fasilitas: '+('Aktif' if counter['is_active'] else 'Nonaktif'),
+        'Kode: '+label(counter.get('code')),
+        'Tanggal monitoring: '+date_label(day),
+    ]
+    if status is None:
+        current = ['Belum ada nomor aktif pada Loket ini.']
+    else:
+        current = [f'Nomor: {daily_number} · {label(counter.get("category"))}',
+                   'Tahap database: '+label(status)]
+        if old:
+            current.append('KLAIM TANGGAL LAMA · '+date_label(counter['service_date']))
+            current.append('Durasi tahap tidak dihitung untuk klaim tanggal lama.')
+        else:
+            current.append(loket_substatus(counter, day)[0])
+        if not old and status == 'DILAYANI':
+            started_at = counter.get('registration_started_at')
+            current.extend(['Pendaftaran dimulai: '+stamp(started_at),
+                            'Durasi sejak pendaftaran dimulai: '+loket_duration_since(now, started_at)])
+            current.append('Durasi tidak membuktikan formulir sedang diketik.')
+        elif not old and status == 'DIPANGGIL':
+            started_at = counter.get('last_called_at')
+            current.extend(['Panggilan terakhir: '+stamp(started_at),
+                            'Durasi sejak panggilan: '+loket_duration_since(now, started_at)])
+    events = data['events']
+    activity = []
+    for event in events:
+        detail = label(event.get('detail'))
+        action = label(event['event_type'])
+        if detail != '—':
+            action += ' · '+detail
+        actor = event.get('staff')
+        activity.append(f'{stamp(event["at"])} · {num(event)} · {action}'
+                        + (' · '+actor if actor else ''))
+    if not activity:
+        activity = ['Belum ada panggilan atau pendaftaran tercatat hari ini.']
+    activity.append('Hanya event DB; tidak merekam klik atau ketikan petugas.')
+    return Page('RINCIAN AKTIVITAS '+counter['name'].upper(),
+                cards=[('STATUS FASILITAS',overview),
+                       ('NOMOR AKTIF',current),
+                       ('5 AKTIVITAS TERCATAT TERAKHIR',activity)],
+                choices=[('refresh','Muat ulang rincian'),BACK],
+                card_bands=[(0,1),(2,)],
+                card_kinds={0:'info',1:'info',2:'info'},
+                breadcrumb='Admin / Monitoring Pelayanan / Rincian Loket')
+
+
 class MonitoringController:
     def __init__(self,controller): self.ctrl=controller
 
@@ -267,9 +407,33 @@ class MonitoringController:
             if a in (None,'back'):return
             if isinstance(a,tuple) and a[0]=='page':index=a[1]
             elif isinstance(a,tuple) and a[0]=='rooms':await self.live('rooms',a[1])
+            elif kind=='loket' and isinstance(a,tuple) and a[0]=='loket_detail':
+                await self.loket_detail(a[1])
             elif a=='filter':
                 result=await self.ctrl.view.form('FILTER KEHADIRAN',[Field('role','Role',role,[(r,r) for r in ('Semua',*ROLES)])])
                 if result is not None:role=result['role'];index=0
+
+    async def loket_detail(self, counter_id):
+        """Submenu rincian Loket: refresh hanya membaca snapshot baru."""
+        import asyncio
+        from ..services import admin_monitor_detail_service as detail_service
+        from ..utils.permissions import AccessDenied
+        from .admin_controller import ERRORS, error_message
+
+        def load():
+            try:
+                return loket_detail_page(detail_service.snapshot(self.ctrl.session, counter_id))
+            except AccessDenied:
+                return Page('AKSES DITOLAK',notice='Rincian Loket khusus Admin.',
+                            error=True,choices=[BACK])
+            except ERRORS as exc:
+                return Page('RINCIAN LOKET TIDAK TERSEDIA',notice=error_message(exc),
+                            error=True,choices=[BACK])
+        while True:
+            action = await self.ctrl.view.menu(await asyncio.to_thread(load), load=load)
+            if action in (None, 'back'):
+                return
+            # Pilihan 'refresh' memuat snapshot baru pada iterasi berikutnya.
 
     async def histories(self):
         import asyncio

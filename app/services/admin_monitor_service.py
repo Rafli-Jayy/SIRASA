@@ -1,6 +1,7 @@
 """Monitoring Admin read-only. Aturan antrean/capacity tetap milik service/DB asli."""
 from . import admin_service as admin
 from .loket_service import project_waiting
+from .voice_call_service import speaker_snapshot
 from ..repositories import admin_monitor_repo as repo
 from ..repositories.loket_repo import readonly_snapshot
 from ..utils.permissions import require_role
@@ -31,6 +32,25 @@ def summarize_attendance(rows, now):
     return result
 
 
+def annotate_voice_playback(counters, speaker, day):
+    """Hanya cocokkan fase worker dengan TTS event *yang sama* di Loket.
+
+    Read-only; status dari antrean/tts_events tidak diubah. Heartbeat yang
+    basi, event tidak cocok, atau panggilan tanggal lain tidak boleh membuat
+    Admin menampilkan animasi playback.
+    """
+    for row in counters:
+        row['voice_phase'] = None
+        if (row.get('status') == 'DIPANGGIL'
+                and row.get('service_date') == day
+                and row.get('voice_state') == 'DIPROSES'
+                and speaker.get('fresh')
+                and row.get('voice_tts_id') is not None
+                and row['voice_tts_id'] == speaker.get('event_id')):
+            row['voice_phase'] = speaker.get('phase')
+
+
+
 def snapshot(session, kind):
     require_role(session,'ADMIN')
     if kind not in KINDS: raise admin.AdminValidationError('Jenis monitoring tidak dikenal.')
@@ -43,6 +63,8 @@ def snapshot(session, kind):
         if kind=='dashboard': data['totals']=repo.totals(connection,day)
         elif kind=='loket':
             data.update(repo.loket(connection,day))
+            data['recent_results'] = repo.recent_loket_results(connection, day)
+            annotate_voice_playback(data['counters'],speaker_snapshot(connection),day)
             data['upcoming'],data['blocked']=project_waiting(data['waiting'],data['streak']) if data['streak'] is not None else ([],True)
         elif kind=='poli': data.update(repo.poli(connection,day,now))
         return data

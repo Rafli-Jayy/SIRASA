@@ -62,13 +62,16 @@ def totals(connection, day):
 def loket(connection, day):
     counters = fetch(connection, """
         SELECT c.id,c.name,c.is_active,q.status,t.daily_number,t.category,t.service_date,
-               voice.state AS voice_state
+               voice.state AS voice_state, voice.tts_id AS voice_tts_id,
+               voice.called_at AT TIME ZONE 'Asia/Jakarta' AS last_called_at,
+               voice.call_type AS last_call_type,
+               registration.started_at AT TIME ZONE 'Asia/Jakarta' AS registration_started_at
         FROM sirasa.counters c
         LEFT JOIN sirasa.queue_entries q ON q.claimed_counter_id=c.id AND q.stage='LOKET'
             AND q.status IN ('DIPANGGIL','DILAYANI')
         LEFT JOIN sirasa.tickets t ON t.id=q.ticket_id
         LEFT JOIN LATERAL (
-            SELECT te.state
+            SELECT te.id AS tts_id, te.state, ce.called_at, ce.call_type
             FROM sirasa.call_events ce
             LEFT JOIN sirasa.tts_events te ON te.call_event_id=ce.id
             WHERE ce.queue_entry_id=q.id AND ce.counter_id=c.id
@@ -76,6 +79,13 @@ def loket(connection, day):
               AND q.status='DIPANGGIL' AND t.service_date=%s
             ORDER BY ce.id DESC,te.id DESC LIMIT 1
         ) voice ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT cs.started_at
+            FROM sirasa.counter_services cs
+            WHERE cs.queue_entry_id=q.id AND cs.counter_id=c.id
+              AND cs.result='SEDANG_PROSES' AND q.status='DILAYANI'
+            ORDER BY cs.id DESC LIMIT 1
+        ) registration ON TRUE
         ORDER BY c.code,c.id
     """, (day,))  # Klaim tanggal lama tetap terlihat; voice hanya untuk panggilan hari ini.
     groups = fetch(connection, """
@@ -184,3 +194,61 @@ HISTORY = {
 
 def history(connection, kind, day):
     return fetch(connection,HISTORY[kind],(day,day))
+
+
+# Hasil dibatasi 7 detik oleh waktu database, bukan status card kosong.
+
+def recent_loket_results(connection, day):
+    """Hasil Loket yang baru dicatat, satu event terbaru per counter.
+
+    BERHASIL/batal: counter_services; terlewat: audit LOKET_MISSED.
+    Untuk log terlewat, counter disimpulkan dari panggilan terakhir *sebelum*
+    audit tersebut, bukan dari claimed_counter_id yang sudah dikosongkan.
+    Semua query SELECT, tanpa mutasi status atau trigger.
+    """
+    return fetch(connection, """
+        WITH result_events AS (
+            SELECT cs.counter_id, t.daily_number, t.category,
+                   cs.finished_at AS event_at,
+                   CASE cs.result
+                       WHEN 'BERHASIL' THEN 'BERHASIL'
+                       WHEN 'DIBATALKAN' THEN 'DIBATALKAN'
+                       WHEN 'KAPASITAS_TIDAK_CUKUP' THEN 'KAPASITAS'
+                   END::text AS result_kind,
+                   ('SERVICE-' || cs.id::text) AS event_key
+              FROM sirasa.counter_services cs
+              JOIN sirasa.tickets t ON t.id=cs.ticket_id
+             WHERE t.service_date=%s
+               AND cs.result IN ('BERHASIL','DIBATALKAN','KAPASITAS_TIDAK_CUKUP')
+               AND cs.finished_at >= transaction_timestamp() - interval '7 seconds'
+               AND cs.finished_at <= transaction_timestamp()
+            UNION ALL
+            SELECT previous_call.counter_id, t.daily_number, t.category,
+                   al.created_at AS event_at,
+                   CASE
+                       WHEN al.reason LIKE 'Nomor dipindahkan setelah lima antrean%%' THEN 'DIKEMBALIKAN'
+                       WHEN al.reason LIKE 'Nomor ditangguhkan%%' THEN 'DITANGGUHKAN'
+                       WHEN al.reason LIKE 'Tiket ditutup sebagai Tidak Hadir%%' THEN 'TIDAK_HADIR'
+                   END::text AS result_kind,
+                   ('MISSED-' || al.id::text) AS event_key
+              FROM sirasa.activity_logs al
+              JOIN sirasa.queue_entries qe ON qe.id=al.entity_id AND qe.stage='LOKET'
+              JOIN sirasa.tickets t ON t.id=qe.ticket_id
+              LEFT JOIN LATERAL (
+                   SELECT ce.counter_id
+                     FROM sirasa.call_events ce
+                    WHERE ce.queue_entry_id=qe.id AND ce.counter_id IS NOT NULL
+                      AND ce.called_at <= al.created_at
+                    ORDER BY ce.called_at DESC, ce.id DESC LIMIT 1
+              ) previous_call ON TRUE
+             WHERE al.action='LOKET_MISSED' AND al.entity_name='queue_entries'
+               AND t.service_date=%s
+               AND al.created_at >= transaction_timestamp() - interval '7 seconds'
+               AND al.created_at <= transaction_timestamp()
+        )
+        SELECT DISTINCT ON (counter_id)
+               counter_id,daily_number,category,event_at,result_kind,event_key
+          FROM result_events
+         WHERE counter_id IS NOT NULL AND result_kind IS NOT NULL
+         ORDER BY counter_id,event_at DESC,event_key DESC
+    """, (day, day))

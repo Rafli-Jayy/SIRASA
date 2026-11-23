@@ -48,7 +48,7 @@ def test_summary_keeps_existing_metrics_and_card_positions():
     assert [x[0] for x in page.cards[2:]]==['Loket 1','Loket 2']
     assert page.pagination=='Halaman 1/2 · 3 data'
     assert page.choices[0][0]==('page',1)
-    assert page.voice_cards=={2}
+    assert page.voice_cards=={2,3}  # Animasi TTS dan pendaftaran aktif.
     summary = metric_card(page.cards[0][0],page.card_metrics[0],page.cards[0][1],72)
     assert 'OPERASIONAL' in visible(summary)
 
@@ -56,7 +56,7 @@ def test_summary_keeps_existing_metrics_and_card_positions():
 @pytest.mark.parametrize('voice_state,expected,pending', [
     ('MENUNGGU', 'Menunggu giliran pengumuman suara',True),
     ('DIPROSES', 'Audio sedang diproses · fase belum pasti',True),
-    ('DIPUTAR', '✓ Audio selesai · menunggu keputusan hadir',False),
+    ('DIPUTAR', '✓ Audio selesai · menunggu keputusan hadir',True),
     ('GAGAL', 'Pengumuman suara gagal',False),
     ('DILEWATI', 'Pengumuman suara dilewati',False),
     (None, 'Status suara tidak terverifikasi',False),
@@ -67,19 +67,24 @@ def test_voice_labels_do_not_fake_playback(voice_state,expected,pending):
     assert (2 in page.voice_cards) is pending
     rendered=make_card('Loket 1',page.cards[2][1],48,kind='status',voice_wave=WAVES[2] if pending else None)
     text=visible(rendered)
-    assert expected in text or (expected=='Audio sedang diproses · fase belum pasti' and 'fase belum pasti' in text)
+    assert 'DIPANGGIL' not in text  # V5: status bisnis diganti satu label fase.
+    assert any(phase in text for phase in ('MENUNGGU', 'AUDIO', 'PANGGILAN', 'DILEWATI', 'GAGAL'))
     assert '▂▄▆█▆▄▂' not in text
-    if pending:
-        assert '··●···' in text
+    if voice_state == 'MENUNGGU':
+        assert '⠄⡀⢀⠠⠐⠈⠁⠂' in text
+    elif voice_state == 'DIPROSES':
+        assert '▓█████▓' in text
+    elif voice_state == 'DIPUTAR':
+        assert 'MENUNGGU HADIR' in text and '✓ Audio selesai' not in text
 
 
 def test_registration_is_not_claimed_as_live_typing():
     page=loket_page(data(counter(2,10,'DILAYANI',voice='DIPROSES',category='PRIORITAS')),0)
     text=visible(make_card('Loket 2',page.cards[2][1],48,kind='status'))
-    assert 'Pendaftaran aktif' in text
-    assert 'DILAYANI' in text
+    assert 'PENDAFTARAN AKTIF' in text
+    assert 'DILAYANI' not in text
     assert 'Form sedang diisi' not in text
-    assert not page.voice_cards
+    assert page.voice_cards == {2}  # Shimmer pada proses pendaftaran terverifikasi.
 
 
 def test_old_claim_has_warning_and_not_counted_as_today():
@@ -106,8 +111,8 @@ def test_narrow_card_keeps_substatus_with_wrapping():
     p=loket_page(data(counter(1,8,'DIPANGGIL','DIPROSES')),0)
     rows=make_card('Loket 1',p.cards[2][1],21,kind='status',voice_wave=WAVES[2])
     txt=visible(rows)
-    assert 'DIPANGGIL' in txt
-    assert 'diproses' in txt and 'belum pasti' in txt
+    assert 'DIPANGGIL' not in txt
+    assert 'MENYIAPKAN' in txt and 'AUDIO' in txt
     assert all(get_cwidth(''.join(x for _,x in row))==21 for row in rows)
 
 
@@ -129,7 +134,7 @@ def test_workspace_has_pending_indicator_without_changing_polling():
 def test_static_marker_is_configured_for_motion_off():
     p=loket_page(data(counter(1,8,'DIPANGGIL','MENUNGGU')),0)
     text=visible(make_card('Loket 1',p.cards[2][1],46,kind='status',voice_wave=WAVES[0]))
-    assert 'Menunggu giliran pengumuman suara' in text
-    assert '●·····' in text
+    assert 'MENUNGGU AUDIO' in text
+    assert '⠁⠂⠄⡀⢀⠠⠐⠈' in text
     # Saat motion nonaktif workspace memakai frame statis.
     assert 'if self.motion.enabled else WAVES[0]' in Path('app/ui/admin_workspace.py').read_text(encoding='utf-8')

@@ -22,7 +22,7 @@ from .ui_theme import STYLE, ActionButton
 from .animations import Motion, WAVES, FRAME_SECONDS
 from .auth_workspace import safe_text
 from ..realtime import ChangeSignal, listen_changes
-from .admin_components import clip, pad, wrap_cells, make_card, equal_height, table_columns, value_style, metric_card, compact_metric_card, calendar_card
+from .admin_components import clip, pad, wrap_cells, make_card, equal_height, table_columns, value_style, metric_card, compact_metric_card, calendar_card, loket_animation_kind, loket_motion_signature
 
 
 class AdminActionButton(ActionButton):
@@ -299,7 +299,8 @@ class AdminWorkspace:
                     elif kind=='calendar':
                         rendered.append(calendar_card(title,lines,card_width,accent=accent))
                     else:
-                        rendered.append(make_card(title,lines,card_width,kind=kind,accent=accent,changed=changed,phase=phase,number_reveal=reveal,voice_wave=voice_wave))
+                        # Clock monotonic per fase; tidak mengubah suara atau DB.
+                        rendered.append(make_card(title,lines,card_width,kind=kind,accent=accent,changed=changed,phase=phase,number_reveal=reveal,voice_wave=voice_wave,motion_time=now if self.motion.enabled else 0.0))
                     accents.append(accent)
                 height=max(map(len,rendered))
                 rendered=[equal_height(r,height,w,a) for r,w,a in zip(rendered,widths,accents)]
@@ -568,9 +569,19 @@ class AdminWorkspace:
         async def animate():
             prev=None
             while True:
+                now=monotonic()
+                is_loket=self.mode=='menu' and self.page.title=='MONITORING SELURUH LOKET'
                 calling=self.mode=='menu' and bool(self.page.voice_cards)
-                voice_wave=WAVES[int(monotonic()/FRAME_SECONDS) % len(WAVES)] if calling else ''
-                key=(self.motion.confirm_glyph(),tuple(self.motion.active_deltas().items()),self.motion.live_pulse(),self.motion.idle_mark() if self.mode=='menu' and (self.page.empty or any(self.page.card_kinds.get(i)=='status' and lines and lines[0]=='Belum ada pasien aktif' for i,(_,lines) in enumerate(self.page.cards))) else '',monotonic()<self.error_until if self.mode=='form' else False,int(max(0,self.change_until-monotonic())*10) if self.mode=='menu' else 0,voice_wave)
+                if is_loket:
+                    # Voice wave hanya untuk playback yang benar-benar PLAYING;
+                    # Orbit/Diamond/Shimmer/Dots tidak perlu redraw tiap 0,1 dtk.
+                    calling=any(i < len(self.page.cards) and
+                                loket_animation_kind(self.page.cards[i][1]) == 'wave'
+                                for i in self.page.voice_cards)
+                voice_wave=WAVES[int(now/FRAME_SECONDS) % len(WAVES)] if calling else ''
+                loket_frames=(loket_motion_signature(self.page.cards,self.page.card_kinds,now)
+                              if is_loket else ())
+                key=(loket_frames,self.motion.confirm_glyph(),tuple(self.motion.active_deltas().items()),self.motion.live_pulse(),self.motion.idle_mark() if self.mode=='menu' and (self.page.empty or any(self.page.card_kinds.get(i)=='status' and lines and lines[0]=='Belum ada pasien aktif' for i,(_,lines) in enumerate(self.page.cards))) else '',monotonic()<self.error_until if self.mode=='form' else False,int(max(0,self.change_until-monotonic())*10) if self.mode=='menu' else 0,voice_wave)
                 if key!=prev:
                     self.app.invalidate();prev=key
                 await asyncio.sleep(.1)

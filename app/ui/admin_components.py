@@ -4,7 +4,72 @@ from prompt_toolkit.utils import get_cwidth
 from .auth_workspace import safe_text
 from .animations import WAVES
 
-# Sumber clock dari animasi lama. Marker TTS bukan indikator PLAYING.
+# UI-ADMIN-LOKET-V5H: animasi fase sesuai pilihan pemilik proyek.
+# Hanya representasi visual; seluruh nama fase adalah label presentasi.
+# Voice Wave asli dipakai khusus ketika service telah mengonfirmasi PLAYING.
+# Durasi untuk animasi hasil tetap dibatasi oleh event V5D, bukan clock renderer.
+LOKET_FRAME_SECONDS = {
+    'ready_rails': 0.80,
+    'unready_fade': 0.90,
+    'pending_braille': 0.50,
+    'preparing_morph': 0.50,
+    'waiting_ripple': 0.80,
+    'registering_chevron': 0.45,
+    'audio_failed_collapse': 0.80,
+    'audio_skipped_ripple': 0.70,
+    'result_success': 0.60,
+    'result_cancel': 0.45,
+    'result_capacity': 0.70,
+    'result_return': 0.60,
+    'result_suspended': 0.50,
+    'result_absent': 0.70,
+}
+
+_LOKET_FRAMES = {
+    # Loket menunggu pasien baru: dua sorotan berjalan bolak-balik.
+    'ready_rails': (
+        '━━────────────━━', '─━━──────────━━─',
+        '──━━────────━━──', '────━━────━━────',
+        '──━━────────━━──', '─━━──────────━━─',
+    ),
+    # Redup saat fasilitas/penugasan belum siap (bukan status DB baru).
+    'unready_fade': ('(((◉)))', '((◎))', '(◌)', '((◎))'),
+    # TTS masih antre; tidak meniru playback.
+    'pending_braille': (
+        '⠁⠂⠄⡀⢀⠠⠐⠈', '⠂⠄⡀⢀⠠⠐⠈⠁',
+        '⠄⡀⢀⠠⠐⠈⠁⠂', '⡀⢀⠠⠐⠈⠁⠂⠄',
+    ),
+    # TTS sedang menyiapkan data suara.
+    'preparing_morph': ('░▒▓█▓▒░', '▒▓███▓▒', '▓█████▓', '▒▓███▓▒'),
+    # Audio selesai dan menunggu konfirmasi hadir/absen.
+    'waiting_ripple': ('─────◎─────', '────(◎)────', '───((◎))───', '────(◎)────'),
+    # Form pendaftaran terbuka/aktif.
+    'registering_chevron': (
+        '≫≫──────────────', '──≫≫────────────',
+        '────≫≫──────────', '──────≫≫────────',
+        '────────≫≫──────', '──────────≫≫────',
+    ),
+    'audio_failed_collapse': ('(((×)))', '((×))', '(×)', '((×))'),
+    'audio_skipped_ripple': ('◉ ◎ ◌ ◌', '◌ ◉ ◎ ◌', '◌ ◌ ◉ ◎', '◎ ◌ ◌ ◉'),
+    # Overlay hasil V5D, muncul hanya jika repository memberikan recent_result.
+    'result_success': ('✧ ⋆ ✦ ⋆ ✧', '⋆ ✦ ⋆ ✧ ⋆', '✦ ⋆ ✧ ⋆ ✦', '⋆ ✧ ⋆ ✦ ⋆'),
+    'result_cancel': (
+        '──────────────≪≪', '────────────≪≪──',
+        '──────────≪≪────', '────────≪≪──────',
+        '──────≪≪────────', '────≪≪──────────',
+    ),
+    'result_capacity': ('〈       〉', '〈     〉', '〈   〉', '〈 × 〉'),
+    'result_return': ('(((↶)))', '((↶))', '(↶)', '↶', '(↶)', '((↶))'),
+    'result_suspended': (
+        '◉ ◎ ◌        ', '  ◌ ◉ ◎      ', '    ◎ ◌ ◉    ',
+        '      ◉ ◎ ◌  ', '        ◌ ◉ ◎', '      ◎ ◌ ◉  ',
+        '    ◉ ◎ ◌    ',
+    ),
+    'result_absent': ('(((◉)))', '((◎))', '(◌)', '—'),
+}
+
+# Helper renderer umum tetap memakai dots klasik; tidak menyebarkan
+# gaya Braille ke card Admin lain yang tidak termasuk Monitoring Loket.
 _TTS_PENDING_DOTS = ('●·····', '·●····', '··●···', '···●··')
 
 
@@ -67,8 +132,156 @@ def value_style(value):
     return ''
 
 
-def make_card(title, lines, width, *, kind='center', accent='class:rule', changed=False, phase=0, number_reveal=None, voice_wave=None, voice_pending=None):
+def _loket_animation_frame(wave, animation, *, motion_time=None):
+    """Frame animasi berdasarkan fase; voice hanya saat PLAYING terverifikasi.
+
+    Fungsi ini murni renderer: tidak memutar audio atau membuat event.
+    """
+    if animation == 'wave':
+        return wave if wave in WAVES else WAVES[0]
+    frames = _LOKET_FRAMES.get(animation)
+    if frames is None:
+        return ''
+    if motion_time is None:
+        try:
+            step = WAVES.index(wave)
+        except (ValueError, TypeError):
+            step = 0
+    else:
+        step = int(motion_time / LOKET_FRAME_SECONDS[animation])
+    return frames[step % len(frames)]
+
+
+def _loket_phase(status, detail):
+    """Satu label fase + satu indikator; state bisnis tidak diubah."""
+    if status == 'HASIL':
+        # Event read-only dari result_events; fase bukan enum database baru.
+        results = {
+            'PENDAFTARAN BERHASIL': ('result_success', 'class:success'),
+            'PENDAFTARAN DIBATALKAN': ('result_cancel', 'class:error'),
+            'PENDAFTARAN GAGAL': ('result_capacity', 'class:error'),
+            'ANTREAN DIKEMBALIKAN': ('result_return', 'class:number'),
+            'PASIEN DITANGGUHKAN': ('result_suspended', 'class:warning'),
+            'TIDAK HADIR': ('result_absent', 'class:warning'),
+        }
+        kind, tone = results.get(detail, ('unknown', 'class:muted'))
+        return detail, '', kind, tone
+    if detail.startswith('Klaim tanggal lama'):
+        return 'PERLU PEMERIKSAAN', '! Klaim tanggal lama', '', 'class:warning'
+    if status == 'DILAYANI':
+        return 'PENDAFTARAN AKTIF', '', 'registering_chevron', 'class:success'
+    if status != 'DIPANGGIL':
+        return 'STATUS TIDAK DIKETAHUI', '—', '', 'class:muted'
+    if detail.startswith('Menunggu giliran'):
+        return 'MENUNGGU AUDIO', '', 'pending_braille', 'class:warning'
+    if detail.startswith('Pengumuman sedang diputar'):
+        return 'MEMANGGIL PASIEN', '', 'wave', 'class:number'
+    if detail.startswith(('Menyiapkan audio', 'Audio sedang diproses')):
+        return 'MENYIAPKAN AUDIO', '', 'preparing_morph', 'class:warning'
+    if detail.startswith('✓ Audio selesai'):
+        return 'MENUNGGU HADIR', '', 'waiting_ripple', 'class:warning'
+    if detail == 'Pengumuman suara gagal':
+        return 'AUDIO GAGAL', '', 'audio_failed_collapse', 'class:error'
+    if detail == 'Pengumuman suara dilewati':
+        return 'AUDIO DILEWATI', '', 'audio_skipped_ripple', 'class:warning'
+    return 'PANGGILAN AKTIF', '—', '', 'class:muted'
+
+
+def loket_animation_kind(lines):
+    """Deteksi fase hanya di card Loket V5; tidak menyentuh card Admin lain."""
+    if not lines or not any(x.startswith('Aktivitas: ') for x in lines[1:]):
+        return None
+    parts = lines[0].split(' · ', 3)
+    active = len(parts) >= 3 and bool(re.fullmatch(r'\d{3,}', parts[0]))
+    if active:
+        detail = parts[3] if len(parts) > 3 else ''
+        return _loket_phase(parts[2], detail)[2] or None
+    return 'ready_rails' if 'Kesiapan: SIAP' in lines else 'unready_fade'
+
+
+def loket_motion_signature(cards, kinds, now):
+    """Redraw pada pergantian frame per fase, tanpa polling DB tambahan.
+
+    Wave playback tetap di-refresh oleh voice_cards (workspace).
+    """
+    result = []
+    for index, (_, lines) in enumerate(cards):
+        if kinds.get(index) != 'status':
+            continue
+        kind = loket_animation_kind(lines)
+        if kind in LOKET_FRAME_SECONDS:
+            result.append((index, kind, int(now / LOKET_FRAME_SECONDS[kind])))
+    return tuple(result)
+
+
+def loket_monitor_card(title, lines, width, *, accent='class:rule',
+                       number_reveal=None, voice_wave=None, voice_pending=None,
+                       motion_time=None, scan_step=None):
+    """Original UI: nomor, kategori, SATU fase, SATU indikator, footer petugas.
+
+    Slot vertikal fase selalu sama agar perubahan status tidak menggeser menu.
+    Metadata aktivitas tetap disimpan untuk halaman rincian, tidak memenuhi card.
+    """
+    inner = width - 2
+    margin = 2 if width >= 12 else (1 if width >= 5 else 0)
+    available = max(1, inner - 2 * margin)
+    first, *notes = lines
+    parts = first.split(' · ', 3)
+    active = len(parts) >= 3 and bool(re.fullmatch(r'\d{3,}', parts[0]))
+    status = parts[2] if active else ''
+    detail = parts[3] if active and len(parts) > 3 else ''
+    rows = [[(accent, '┌' + '─' * inner + '┐')]]
+
+    def centered(text, tone='class:muted', *, indicator=False):
+        # Indikator fase selalu satu baris agar frame panjang tidak mengubah
+        # tinggi card/menu ketika terminal menyempit.
+        pieces = [clip(text, available)] if indicator else wrap_cells(text, available)
+        for piece in pieces:
+            rows.append([(accent, '│'), (tone, ' ' * margin + pad(piece, available, 'center') + ' ' * margin), (accent, '│')])
+
+    for part in wrap_cells(title, available):
+        centered(part, 'class:muted')
+
+    if active:
+        centered(number_reveal or parts[0], 'class:art')
+        centered(parts[1], 'class:warning' if parts[1] == 'PRIORITAS' else 'class:number')
+        phase, static_indicator, animation, tone = _loket_phase(status, detail)
+        centered(phase, tone)
+        # Satu indikator animasi per fase; tanpa uraian panjang.
+        centered(_loket_animation_frame(voice_wave, animation, motion_time=motion_time)
+                 or static_indicator or ' ', tone, indicator=True)
+    else:
+        # Kesiapan diambil dari state attendance & keaktifan fasilitas,
+        # bukan disimpulkan sekadar karena nomor aktif kosong.
+        ready = 'Kesiapan: SIAP' in notes
+        centered('—', 'class:art')
+        centered(' ', 'class:muted')  # slot kategori tetap untuk simetri.
+        centered('SIAP MELAYANI' if ready else 'BELUM SIAP',
+                 'class:success' if ready else 'class:warning')
+        centered(_loket_animation_frame(voice_wave,
+                                         'ready_rails' if ready else 'unready_fade',
+                                         motion_time=motion_time),
+                 'class:success' if ready else 'class:muted', indicator=True)
+
+    rows.append([(accent, '├' + '─' * inner + '┤')])
+    footer = [x for x in notes if not x.startswith(('Aktivitas: ', 'Durasi: ', 'Kesiapan: '))]
+    for item in footer:
+        tone = ('class:success' if item == 'Fasilitas aktif' else
+                'class:error' if item == 'Fasilitas nonaktif' else
+                'class:warning' if item.startswith('KLAIM TANGGAL LAMA') else
+                value_style(item.rsplit(' · ', 1)[-1]))
+        centered(item, tone)
+    rows.append([(accent, '└' + '─' * inner + '┘')])
+    return rows
+
+
+def make_card(title, lines, width, *, kind='center', accent='class:rule', changed=False, phase=0, number_reveal=None, voice_wave=None, voice_pending=None, scan_step=None, motion_time=None):
     """Baris berupa fragmen berwarna. Border terpisah dari teks."""
+    if kind == 'status' and lines and any(x.startswith('Aktivitas: ') for x in lines[1:]):
+        return loket_monitor_card(title, lines, width, accent=accent,
+                                  number_reveal=number_reveal, voice_wave=voice_wave,
+                                  voice_pending=voice_pending, scan_step=scan_step,
+                                  motion_time=motion_time)
     inner=width-2; margin=2 if width>=12 else 1; available=max(1,inner-2*margin)
     rows=[]
     def border(top):

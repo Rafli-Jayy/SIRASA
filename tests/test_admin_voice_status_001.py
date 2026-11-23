@@ -19,13 +19,13 @@ def snapshot(*, status='DIPANGGIL', voice_state='DIPROSES', number=2, day=DAY):
 
 
 @pytest.mark.parametrize('voice_state,pending', [
-    ('MENUNGGU',True), ('DIPROSES',True), ('DIPUTAR',False),
+    ('MENUNGGU',True), ('DIPROSES',True), ('DIPUTAR',True),
     ('GAGAL',False), ('DILEWATI',False), (None,False),
 ])
 def test_voice_pending_is_not_playback(voice_state, pending):
     page=loket_page(snapshot(voice_state=voice_state),0)
     assert page.cards[2][1][0].startswith('002 · REGULER · DIPANGGIL · ')
-    assert (2 in page.voice_cards)==pending  # Event animasi TTS: renderer menggambar titik, bukan waveform.
+    assert (2 in page.voice_cards) == pending  # DIPUTAR = scanning MENUNGGU HADIR, bukan playback.
     assert page.card_kinds[2]=='status'
 
 
@@ -36,7 +36,7 @@ def test_voice_pending_is_not_playback(voice_state, pending):
 ])
 def test_no_voice_animation_for_inactive_claims(kwargs):
     page=loket_page(snapshot(**kwargs),0)
-    assert not page.voice_cards
+    assert page.voice_cards == ({2} if kwargs.get('status') == 'DILAYANI' else set())
 
 
 def test_status_colors_and_wave_use_existing_theme_classes():
