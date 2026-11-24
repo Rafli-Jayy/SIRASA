@@ -1,4 +1,8 @@
-"""Navigasi Admin 019. Seluruh mutasi didelegasikan ke service lama."""
+"""Navigasi Admin SIRASA. UI-JADWAL-007: kartu seluruh penugasan harian.
+
+Berasal dari controller main 80dfc98 + alur UI-JADWAL-006 + AUTO-SCHEDULE-002.
+Hanya UI; tidak membuat SQL atau mengubah transaksi bisnis.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -17,7 +21,6 @@ from .menu_admin import LABELS, _record_label, _db_error_message
 from . import admin_monitor, admin_dashboards
 from .admin_schedule import ScheduleController
 from .admin_auto_schedule import AutoScheduleController
-from .admin_schedule_manage import ScheduleManageController
 
 ERRORS=(admin.AdminValidationError, PasswordPolicyError, CryptoDependencyError,
         ConfigurationError, DatabaseDependencyError, DatabaseConnectionError, PsycopgError)
@@ -102,142 +105,259 @@ class AdminController:
         except ERRORS as exc:
             return Page(title,choices=choices,notice='Dashboard tidak tersedia: '+error_message(exc),error=True)
 
-
     async def group(self, key):
-        # Menu fasilitas tetap seperti sebelumnya.
+        # UI-JADWAL-005: hanya memperbarui tampilan dan navigasi jadwal.
+        # Manajemen fasilitas tetap memakai alur lama.
         if key != 'schedules':
             title, kinds = GROUPS[key]
             while True:
                 choices = [(kind, 'Kelola ' + LABELS[kind]) for kind in kinds]
-                choice = await self.view.menu(await asyncio.to_thread(
+                selected = await self.view.menu(await asyncio.to_thread(
                     self.context_page, key, title.upper(), choices + [BACK]))
-                if choice in (None, 'back'):
+                if selected in (None, 'back'):
                     return
-                await self.manage(choice)
+                await self.manage(selected)
 
-        # Menu jadwal baru: ringkas, membaca penugasan yang tersimpan.
         from datetime import timedelta
         from .admin_schedule import today_wib
+
+        HARI = ('Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min')
+        KOLOM = [
+            ('role', 'Role', 9, 7, True),
+            ('staff', 'Petugas', 23, 12, False),
+            ('shift', 'Shift', 20, 10, True),
+            ('location', 'Lokasi', 22, 10, True),
+            ('status', 'Status', 14, 10, False),
+        ]
 
         def tanggal(record):
             value = record['work_date']
             return value if isinstance(value, date) else date.fromisoformat(str(value))
 
+        def tugas_pada(records, hari, *, semua_status=False):
+            # Urutan asli repository sudah berdasarkan jam mulai shift.
+            return [r for r in records if tanggal(r) == hari
+                    and (semua_status or r['status'] == 'TERJADWAL')]
+
+        def nama_hari(hari):
+            return f'{HARI[hari.weekday()]} {hari:%d/%m/%Y}'
+
+        async def rincian_hari(hari):
+            # Menampilkan semua status agar pembatalan/penggantian tetap terlihat.
+            records = await self.call('list_data', 'daily')
+            semua = tugas_pada(records, hari, semua_status=True)
+            rows = [
+                (r['duty_type'], r['staff_name'], r['shift'],
+                 r['location_name'] or '—', r['status'])
+                for r in semua
+            ]
+            await ScheduleController(self).paginated(
+                'RINCIAN JADWAL · ' + nama_hari(hari), rows, KOLOM,
+                notes=[
+                    f'{len(tugas_pada(records, hari))} penugasan aktif; '
+                    f'{len(semua)} catatan keseluruhan.',
+                    'TERJADWAL berarti masuk jadwal, belum tentu sudah Check-in.',
+                    'Data dibaca dari penugasan harian yang tersimpan.',
+                ],
+            )
+
         async def lihat_jadwal():
             awal = today_wib()
-            semua_status = False
             while True:
-                akhir = awal + timedelta(days=6)
                 records = await self.call('list_data', 'daily')
-                hasil = sorted(
-                    (r for r in records
-                     if awal <= tanggal(r) <= akhir
-                     and (semua_status or r['status'] == 'TERJADWAL')),
-                    key=lambda r: (tanggal(r), r['shift'], r['staff_name'], r['id']),
-                )
-                rows = [
-                    (str(tanggal(r)), r['duty_type'], r['staff_name'],
-                     r['shift'], r['location_name'] or '—', r['status'])
-                    for r in hasil
-                ]
-                await ScheduleController(self).paginated(
-                    'JADWAL PETUGAS TERSIMPAN', rows,
-                    [('date', 'Tanggal', 12, 10, False),
-                     ('role', 'Role', 9, 7, True),
-                     ('staff', 'Petugas', 22, 12, False),
-                     ('shift', 'Shift', 18, 9, True),
-                     ('location', 'Lokasi', 20, 10, True),
-                     ('status', 'Status', 13, 10, True)],
-                    notes=[f'Periode {awal} s.d. {akhir}',
-                           'Ini jadwal tersimpan, bukan preview generator.',
-                           'Belum ada data? Ganti tanggal atau buat jadwal otomatis.'],
-                )
-                action = await self.view.menu(Page(
-                    'PILIH TINDAKAN JADWAL',
-                    choices=[('date', 'Ganti tanggal awal'),
-                             ('status', 'Tampilkan semua status' if not semua_status
-                              else 'Tampilkan jadwal aktif saja'),
-                             ('refresh', 'Muat ulang daftar'), BACK],
-                    breadcrumb='Admin / Jadwal & Penugasan', compact=True,
+                choices = []
+                for offset in range(7):
+                    hari = awal + timedelta(days=offset)
+                    aktif = tugas_pada(records, hari)
+                    pilihan = f'{nama_hari(hari)}  ·  {len(aktif)} penugasan aktif'
+                    choices.append((('day', hari), pilihan))
+                choices.extend([
+                    ('prev', '7 hari sebelumnya'),
+                    ('next', '7 hari berikutnya'),
+                    ('date', 'Cari tanggal tertentu'),
+                    ('today', 'Kembali ke hari ini'),
+                    BACK,
+                ])
+                selected = await self.view.menu(Page(
+                    'LIHAT JADWAL PER HARI',
+                    cards=[('PILIH TANGGAL', [
+                        f'Periode: {awal:%d/%m/%Y} – {(awal + timedelta(days=6)):%d/%m/%Y}',
+                        'Pilih tanggal untuk melihat semua nama, shift, lokasi, dan status.',
+                    ])],
+                    choices=choices,
+                    breadcrumb='Admin / Jadwal & Penugasan',
+                    compact=True,
                 ))
-                if action in (None, 'back'):
+                if selected in (None, 'back'):
                     return
-                if action == 'status':
-                    semua_status = not semua_status
-                elif action == 'date':
-                    value = await self.view.form('PILIH PERIODE', [
-                        Field('awal', 'Tanggal awal (YYYY-MM-DD)', awal.isoformat())
+                if selected == 'prev':
+                    awal -= timedelta(days=7)
+                elif selected == 'next':
+                    awal += timedelta(days=7)
+                elif selected == 'today':
+                    awal = today_wib()
+                elif selected == 'date':
+                    answer = await self.view.form('CARI TANGGAL JADWAL', [
+                        Field('day', 'Tanggal (YYYY-MM-DD)', awal.isoformat())
                     ])
-                    if value is not None:
+                    if answer is not None:
                         try:
-                            awal = date.fromisoformat(str(value['awal']))
+                            awal = date.fromisoformat(str(answer['day']).strip())
                         except ValueError:
                             await self.message('TANGGAL TIDAK VALID',
                                                'Gunakan format YYYY-MM-DD.', error=True)
-                # Refresh membaca data terbaru pada putaran berikutnya.
+                elif isinstance(selected, tuple) and selected[0] == 'day':
+                    await rincian_hari(selected[1])
 
         async def pengaturan_jadwal():
             while True:
-                action = await self.view.menu(Page(
+                selected = await self.view.menu(Page(
                     'PENGATURAN JADWAL',
-                    cards=[('MENU LANJUTAN', [
-                        'Pola mingguan dan penugasan manual tetap tersedia.',
-                        'Generator otomatis baru tidak wajib memakai pola mingguan.',
+                    cards=[('PENGATURAN LANJUTAN', [
+                        'Pengaturan manual dan generator lama tetap tersedia.',
                     ])],
-                    choices=[('shifts', 'Kelola Shift'),
-                             ('weekly', 'Kelola Jadwal Mingguan'),
-                             ('daily', 'Kelola Penugasan Harian (manual)'),
-                             ('generate', 'Generate dari Jadwal Mingguan (lama)'),
-                             ('sessions', 'Sesi Pelayanan Poli'), BACK],
+                    choices=[
+                        ('shifts', 'Kelola Shift Pelayanan'),
+                        ('weekly', 'Kelola Jadwal Mingguan'),
+                        ('daily', 'Kelola Penugasan Harian (manual)'),
+                        ('generate', 'Generate dari Jadwal Mingguan (lama)'),
+                        ('sessions', 'Sesi Pelayanan Poli'),
+                        BACK,
+                    ],
                     breadcrumb='Admin / Jadwal & Penugasan', compact=True,
                 ))
-                if action in (None, 'back'):
+                if selected in (None, 'back'):
                     return
-                if action in ('shifts', 'weekly', 'daily'):
-                    await self.manage(action)
-                elif action == 'generate':
+                if selected in ('shifts', 'weekly', 'daily'):
+                    await self.manage(selected)
+                elif selected == 'generate':
                     await ScheduleController(self).generate()
-                elif action == 'sessions':
+                elif selected == 'sessions':
                     await ScheduleController(self).sessions()
 
+        # DASHBOARD: seluruh petugas terjadwal hari ini, tanpa batas jumlah.
         while True:
             today = today_wib()
             records = await self.call('list_data', 'daily')
-            aktif = [r for r in records if r['status'] == 'TERJADWAL']
+            shifts = await self.call('list_data', 'shifts')
 
-            def ringkasan(hari):
-                subset = [r for r in aktif if tanggal(r) == hari]
-                jumlah = ', '.join(
-                    f'{role}: {sum(r["duty_type"] == role for r in subset)}'
-                    for role in ('LOKET', 'POLI', 'DOKTER')
+            # Jam berasal dari master shift, bukan ditebak dari nama shift.
+            jam_shift = {
+                r['name']: (
+                    f'{str(r["start_time"])[:5]}–{str(r["end_time"])[:5]}'
                 )
-                return f'{hari:%d/%m/%Y}  ·  {jumlah}'
+                for r in shifts
+            }
+            aktif = tugas_pada(records, today)
+            per_role = {
+                role: [r for r in aktif if r['duty_type'] == role]
+                for role in ('LOKET', 'POLI', 'DOKTER')
+            }
+            peran_dikenal = tuple(per_role)
+            peran_lain = [r for r in aktif if r['duty_type'] not in peran_dikenal]
 
-            choice = await self.view.menu(Page(
+            # Ringkasan satu kartu; seluruh staf muncul pada kartu masing-masing.
+            cards = [(
+                'HARI INI · ' + nama_hari(today),
+                [
+                    f'{len(aktif)} penugasan aktif · '
+                    f'{len({r["username"] for r in aktif})} petugas berbeda',
+                    '   '.join(
+                        f'{role}: {len(per_role[role])}'
+                        for role in per_role
+                    ),
+                    'PgUp / PgDn: telusuri SEMUA kartu petugas.',
+                ],
+            )]
+            card_kinds = {0: 'center'}
+            card_bands = [(0,)]
+
+            def tambah_kartu_role(role, daftar):
+                if not daftar:
+                    return
+
+                # Judul kategori menempati satu baris penuh.
+                header = len(cards)
+                cards.append((
+                    f'{role} · {len(daftar)} PENUGASAN',
+                    ['Semua penugasan aktif kategori ini.'],
+                ))
+                card_bands.append((header,))
+
+                indeks_kartu = []
+                for nomor, record in enumerate(daftar, 1):
+                    indeks = len(cards)
+                    nama = str(record['staff_name'])
+                    shift = str(record['shift'])
+                    lokasi = str(record['location_name'] or 'Belum tersedia')
+                    akun = str(record['username'])
+                    cards.append((
+                        f'{nomor:02d} · {nama}',
+                        [
+                            f'Shift: {shift}',
+                            f'Jam: {jam_shift.get(shift, "Tidak tersedia")}',
+                            f'Lokasi: {lokasi}',
+                            f'Akun: {akun}',
+                            f'Status: {record["status"]}',
+                        ],
+                    ))
+                    card_kinds[indeks] = 'info'
+                    indeks_kartu.append(indeks)
+
+                # Dua kartu sejajar pada terminal lebar;
+                # workspace otomatis menyusun satu kolom bila sempit.
+                for posisi in range(0, len(indeks_kartu), 2):
+                    card_bands.append(tuple(indeks_kartu[posisi:posisi + 2]))
+
+            for role, daftar in per_role.items():
+                tambah_kartu_role(role, daftar)
+            if peran_lain:
+                # Aman bila kelak ada tipe tugas lain di daftar.
+                tambah_kartu_role('LAINNYA', peran_lain)
+
+            if not aktif:
+                indeks = len(cards)
+                cards.append((
+                    'BELUM ADA PENUGASAN HARI INI',
+                    [
+                        'Tidak ada penugasan dengan status TERJADWAL.',
+                        'Periksa tanggal dan hasil penyimpanan jadwal otomatis.',
+                    ],
+                ))
+                card_bands.append((indeks,))
+
+            selected = await self.view.menu(Page(
                 'JADWAL & PENUGASAN',
-                cards=[('JADWAL BENAR-BENAR TERSIMPAN', [
-                    'Hari ini  —  ' + ringkasan(today),
-                    'Besok     —  ' + ringkasan(today + timedelta(days=1)),
-                    'Jumlah ini penugasan, bukan jumlah petugas sudah check-in.',
-                ])],
-                choices=[('auto', 'Buat Jadwal Otomatis'),
-                         ('list', 'Lihat Jadwal Petugas'),
-                         ('manage', 'Kelola & Perbaiki Jadwal'),
-                         ('settings', 'Pengaturan Jadwal'), BACK],
-                breadcrumb='Admin / Jadwal & Penugasan', compact=True,
+                cards=cards,
+                card_kinds=card_kinds,
+                card_bands=card_bands,
+                choices=[
+                    ('auto', 'Buat Jadwal Otomatis'),
+                    ('list', 'Lihat Jadwal Petugas per Hari'),
+                    ('manage', 'Kelola & Perbaiki Jadwal'),
+                    ('settings', 'Pengaturan Jadwal'),
+                    BACK,
+                ],
+                notice=(
+                    'TERJADWAL = penugasan tersimpan, bukan bukti '
+                    'Check-in atau kesiapan melayani.'
+                ),
+                breadcrumb='Admin / Jadwal & Penugasan',
+                compact=True,
+                pinned=True,
             ))
-            if choice in (None, 'back'):
+
+            if selected in (None, 'back'):
                 return
-            if choice == 'auto':
+            if selected == 'auto':
                 await AutoScheduleController(self).run()
-            elif choice == 'list':
+            elif selected == 'list':
                 await lihat_jadwal()
-            elif choice == 'manage':
+            elif selected == 'manage':
                 from .admin_schedule_manage import ScheduleManageController
                 await ScheduleManageController(self).run()
-            elif choice == 'settings':
+            elif selected == 'settings':
                 await pengaturan_jadwal()
-
 
     async def manage(self,kind):
         while True:

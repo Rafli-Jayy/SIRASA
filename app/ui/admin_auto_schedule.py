@@ -15,6 +15,12 @@ class AutoScheduleController:
         self.p = parent
 
     async def run(self):
+        """Entrypoint utama: tiga role dalam satu rencana dan satu konfirmasi."""
+        from .admin_auto_schedule_multi import MultiAutoScheduleController
+        await MultiAutoScheduleController(self.p, single_controller=self).run()
+
+    async def run_single(self):
+        """Mode lanjutan untuk kebutuhan satu role; perilaku lama dipertahankan."""
         role = await self.p.view.menu(Page(
             'PILIH JENIS PENUGASAN',
             cards=[('GENERATE OTOMATIS', [
