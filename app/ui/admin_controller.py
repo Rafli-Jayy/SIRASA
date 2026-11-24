@@ -17,6 +17,7 @@ from .menu_admin import LABELS, _record_label, _db_error_message
 from . import admin_monitor, admin_dashboards
 from .admin_schedule import ScheduleController
 from .admin_auto_schedule import AutoScheduleController
+from .admin_schedule_manage import ScheduleManageController
 
 ERRORS=(admin.AdminValidationError, PasswordPolicyError, CryptoDependencyError,
         ConfigurationError, DatabaseDependencyError, DatabaseConnectionError, PsycopgError)
@@ -101,25 +102,142 @@ class AdminController:
         except ERRORS as exc:
             return Page(title,choices=choices,notice='Dashboard tidak tersedia: '+error_message(exc),error=True)
 
-    async def group(self,key):
-        title,kinds=GROUPS[key]
-        while True:
-            choices=[(k,'Kelola '+LABELS[k]) for k in kinds]
-            if key=='schedules':
-                choices = [
-                    ('auto_schedule', '01  Buat Jadwal Otomatis'),
-                    *choices,
-                    ('generate', 'Generate dari Jadwal Mingguan (lama)'),
-                    ('sessions', 'Sesi Pelayanan Poli'),
+
+    async def group(self, key):
+        # Menu fasilitas tetap seperti sebelumnya.
+        if key != 'schedules':
+            title, kinds = GROUPS[key]
+            while True:
+                choices = [(kind, 'Kelola ' + LABELS[kind]) for kind in kinds]
+                choice = await self.view.menu(await asyncio.to_thread(
+                    self.context_page, key, title.upper(), choices + [BACK]))
+                if choice in (None, 'back'):
+                    return
+                await self.manage(choice)
+
+        # Menu jadwal baru: ringkas, membaca penugasan yang tersimpan.
+        from datetime import timedelta
+        from .admin_schedule import today_wib
+
+        def tanggal(record):
+            value = record['work_date']
+            return value if isinstance(value, date) else date.fromisoformat(str(value))
+
+        async def lihat_jadwal():
+            awal = today_wib()
+            semua_status = False
+            while True:
+                akhir = awal + timedelta(days=6)
+                records = await self.call('list_data', 'daily')
+                hasil = sorted(
+                    (r for r in records
+                     if awal <= tanggal(r) <= akhir
+                     and (semua_status or r['status'] == 'TERJADWAL')),
+                    key=lambda r: (tanggal(r), r['shift'], r['staff_name'], r['id']),
+                )
+                rows = [
+                    (str(tanggal(r)), r['duty_type'], r['staff_name'],
+                     r['shift'], r['location_name'] or '—', r['status'])
+                    for r in hasil
                 ]
-            kind=await self.view.menu(await asyncio.to_thread(self.context_page,key,title.upper(),choices+[BACK]))
-            if kind in (None,'back'): return
-            if kind == 'auto_schedule':
+                await ScheduleController(self).paginated(
+                    'JADWAL PETUGAS TERSIMPAN', rows,
+                    [('date', 'Tanggal', 12, 10, False),
+                     ('role', 'Role', 9, 7, True),
+                     ('staff', 'Petugas', 22, 12, False),
+                     ('shift', 'Shift', 18, 9, True),
+                     ('location', 'Lokasi', 20, 10, True),
+                     ('status', 'Status', 13, 10, True)],
+                    notes=[f'Periode {awal} s.d. {akhir}',
+                           'Ini jadwal tersimpan, bukan preview generator.',
+                           'Belum ada data? Ganti tanggal atau buat jadwal otomatis.'],
+                )
+                action = await self.view.menu(Page(
+                    'PILIH TINDAKAN JADWAL',
+                    choices=[('date', 'Ganti tanggal awal'),
+                             ('status', 'Tampilkan semua status' if not semua_status
+                              else 'Tampilkan jadwal aktif saja'),
+                             ('refresh', 'Muat ulang daftar'), BACK],
+                    breadcrumb='Admin / Jadwal & Penugasan', compact=True,
+                ))
+                if action in (None, 'back'):
+                    return
+                if action == 'status':
+                    semua_status = not semua_status
+                elif action == 'date':
+                    value = await self.view.form('PILIH PERIODE', [
+                        Field('awal', 'Tanggal awal (YYYY-MM-DD)', awal.isoformat())
+                    ])
+                    if value is not None:
+                        try:
+                            awal = date.fromisoformat(str(value['awal']))
+                        except ValueError:
+                            await self.message('TANGGAL TIDAK VALID',
+                                               'Gunakan format YYYY-MM-DD.', error=True)
+                # Refresh membaca data terbaru pada putaran berikutnya.
+
+        async def pengaturan_jadwal():
+            while True:
+                action = await self.view.menu(Page(
+                    'PENGATURAN JADWAL',
+                    cards=[('MENU LANJUTAN', [
+                        'Pola mingguan dan penugasan manual tetap tersedia.',
+                        'Generator otomatis baru tidak wajib memakai pola mingguan.',
+                    ])],
+                    choices=[('shifts', 'Kelola Shift'),
+                             ('weekly', 'Kelola Jadwal Mingguan'),
+                             ('daily', 'Kelola Penugasan Harian (manual)'),
+                             ('generate', 'Generate dari Jadwal Mingguan (lama)'),
+                             ('sessions', 'Sesi Pelayanan Poli'), BACK],
+                    breadcrumb='Admin / Jadwal & Penugasan', compact=True,
+                ))
+                if action in (None, 'back'):
+                    return
+                if action in ('shifts', 'weekly', 'daily'):
+                    await self.manage(action)
+                elif action == 'generate':
+                    await ScheduleController(self).generate()
+                elif action == 'sessions':
+                    await ScheduleController(self).sessions()
+
+        while True:
+            today = today_wib()
+            records = await self.call('list_data', 'daily')
+            aktif = [r for r in records if r['status'] == 'TERJADWAL']
+
+            def ringkasan(hari):
+                subset = [r for r in aktif if tanggal(r) == hari]
+                jumlah = ', '.join(
+                    f'{role}: {sum(r["duty_type"] == role for r in subset)}'
+                    for role in ('LOKET', 'POLI', 'DOKTER')
+                )
+                return f'{hari:%d/%m/%Y}  ·  {jumlah}'
+
+            choice = await self.view.menu(Page(
+                'JADWAL & PENUGASAN',
+                cards=[('JADWAL BENAR-BENAR TERSIMPAN', [
+                    'Hari ini  —  ' + ringkasan(today),
+                    'Besok     —  ' + ringkasan(today + timedelta(days=1)),
+                    'Jumlah ini penugasan, bukan jumlah petugas sudah check-in.',
+                ])],
+                choices=[('auto', 'Buat Jadwal Otomatis'),
+                         ('list', 'Lihat Jadwal Petugas'),
+                         ('manage', 'Kelola & Perbaiki Jadwal'),
+                         ('settings', 'Pengaturan Jadwal'), BACK],
+                breadcrumb='Admin / Jadwal & Penugasan', compact=True,
+            ))
+            if choice in (None, 'back'):
+                return
+            if choice == 'auto':
                 await AutoScheduleController(self).run()
-            elif kind == 'generate':
-                await ScheduleController(self).generate()
-            elif kind=='sessions': await ScheduleController(self).sessions()
-            else: await self.manage(kind)
+            elif choice == 'list':
+                await lihat_jadwal()
+            elif choice == 'manage':
+                from .admin_schedule_manage import ScheduleManageController
+                await ScheduleManageController(self).run()
+            elif choice == 'settings':
+                await pengaturan_jadwal()
+
 
     async def manage(self,kind):
         while True:
