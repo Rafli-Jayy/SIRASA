@@ -165,8 +165,15 @@ def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iter
 def _read_week_on_connection(conn, session, week_day: date) -> WeekInputs:
     """Internal: gunakan koneksi baru; otorisasi ulang di snapshot yang sama."""
     require_role(session, 'ADMIN')
-    begin, end = week_bounds(week_day)
+    week_bounds(week_day)
     repo.begin_read_only(conn)
+    return _load_week_snapshot(conn, session, week_day)
+
+
+def _load_week_snapshot(conn, session, week_day: date) -> WeekInputs:
+    """Pembacaan bersama; pemanggil wajib menjamin snapshot/lock transaksi."""
+    require_role(session, 'ADMIN')
+    begin, end = week_bounds(week_day)
     if repo.account_status(conn, session.user_id) != ('ADMIN', True):
         raise AccessDenied('Sesi Admin sudah tidak aktif atau role berubah.')
     return build_week_inputs(week_day,

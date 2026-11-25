@@ -1,0 +1,40 @@
+diff --git a/app/ui/admin_controller.py b/app/ui/admin_controller.py
+--- a/app/ui/admin_controller.py
++++ b/app/ui/admin_controller.py
+@@ -1,10 +1,7 @@
+-"""Navigasi ADMIN tanpa pengelolaan jadwal/penugasan.
++"""Navigasi ADMIN; penjadwalan terbatas melalui submenu 01D2.
+ 
+-Sistem pelayanan LOKET/POLI tetap bergantung pada record penugasan lama
+-di PostgreSQL. Tidak membuat, mengubah, atau menerbitkan jadwal baru.
++Tidak ada publikasi otomatis pada login atau refresh dashboard.
+ """
+ from __future__ import annotations
+ 
+-# SIRASA_SCHEDULE_CLEANUP_001: menu dan rute penjadwalan telah dihapus.
+-
+ import asyncio
+@@ -63,12 +60,9 @@
+     def dashboard(self):
+         try:
+             page = admin_monitor.dashboard_page(self.service.monitoring_snapshot(self.session,"dashboard"))
+-            # admin_monitor is shared with operational attendance, so preserve
+-            # its status cards but remove the old scheduling entry point.
+-            page.choices = [(key, label) for key, label in page.choices if key != 'schedules']
+             return page
+         except ERRORS as exc:
+-            return Page('PUSAT KENDALI ADMIN', choices=[c for c in admin_monitor.MAIN_CHOICES if c[0] != 'schedules'],notice=error_message(exc),error=True)
++            return Page('PUSAT KENDALI ADMIN', choices=list(admin_monitor.MAIN_CHOICES),notice=error_message(exc),error=True)
+         except AccessDenied as exc:
+             return Page('AKSES DITOLAK', choices=[('logout','Logout')],notice=str(exc),error=True)
+ 
+@@ -92,6 +86,9 @@
+                     elif action=='rollover':
+                         from .admin_rollover import RolloverController
+                         await RolloverController(self).choose()
++                    elif action=='schedules':
++                        from .admin_scheduling_01d2 import SchedulingController
++                        await SchedulingController(self).choose()
+                     elif action=='users': await self.manage('users')
+                     elif action in GROUPS: await self.group(action)
+                 except ERRORS as exc: await self.message('OPERASI TIDAK BERHASIL',error_message(exc),error=True)
