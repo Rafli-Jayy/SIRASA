@@ -1,6 +1,8 @@
 """Satu terminal: python -m app.launcher [--client]."""
 from __future__ import annotations
 
+# SIRASA_SCHEDULE_CLEANUP_001: tidak menjalankan autopilot.
+
 import argparse
 
 from dotenv import load_dotenv
@@ -28,7 +30,6 @@ def run(argv=None):
         timeout = timeout if 1 <= timeout <= 300 else 45
     except VoiceValidationError:
         timeout = 45  # Worker akan melaporkan konfigurasi salah tanpa menutup UI.
-    # Pocket init + sintesis + fallback Piper persistent/one-shot, playback dan cleanup.
     with ManagedVoice(shutdown_timeout=4 * timeout + 60):
         main()
 
