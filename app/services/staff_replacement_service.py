@@ -9,7 +9,7 @@ from ..utils.permissions import require_role
 from . import staff_availability_service as leave
 from .scheduling_inputs_service import _load_week_snapshot, DemandSlot
 from .scheduling_generator_service import _duty_from_row, _key
-from .scheduling_rules import validate_normal_change, validate_normal_shift, validate_shift_gap
+from .scheduling_rules import validate_normal_change, validate_normal_shift, validate_shift_gap, WIB
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,14 @@ def _plan(conn, session, staff_id, start, end):
     return _plan_assignment(conn, session, p, p.affected[0])
 
 
-def _plan_assignment(conn, session, p, assignment_id):
+def _validate_emergency_window(now, window):
+    validate_normal_shift(window)
+    local = now.astimezone(WIB)
+    if local.date() != window.work_date or local >= window.starts_at:
+        raise leave.AvailabilityError("Darurat 01F3A hanya untuk hari ini sebelum shift dimulai (WIB).")
+
+
+def _plan_assignment(conn, session, p, assignment_id, *, emergency=False):
     old = repo.duty(conn, assignment_id)
     staff_id = p.staff_id
     if old is None or old['id'] != assignment_id or old['status']!='TERJADWAL' or old['user_id']!=staff_id:
@@ -59,7 +66,10 @@ def _plan_assignment(conn, session, p, assignment_id):
     d = _duty_from_row(old)
     now = gen.database_now(conn)
     validate_normal_shift(d.window)
-    validate_normal_change(now,old=d.window,new=d.window)
+    if emergency:
+        _validate_emergency_window(now, d.window)
+    else:
+        validate_normal_change(now,old=d.window,new=d.window)
     week = _load_week_snapshot(conn,session,d.window.work_date)
     slot = next((s for s in week.slots if _key(s)==d.key),None)
     if slot is None or slot.needed<=0 or slot.window!=d.window:
@@ -68,6 +78,8 @@ def _plan_assignment(conn, session, p, assignment_id):
         raise leave.AvailabilityError('Kebutuhan belum valid: '+' '.join(slot.blockers))
     duties = tuple(_duty_from_row(r) for r in gen.existing_assignments(conn,week.begin,week.end))
     same_day = [e for e in duties if e.window.work_date==d.window.work_date]
+    if emergency and sum(e.user_id == staff_id for e in same_day) != 1:
+        raise leave.AvailabilityError("Darurat multi-shift petugas belum didukung.")
     same_slot = [e for e in same_day if e.key==d.key]
     if len(same_slot)!=slot.needed or not any(e.assignment_id==d.assignment_id for e in same_slot):
         raise leave.AvailabilityError('Jumlah penugasan existing tidak sesuai kebutuhan; perlu review.')

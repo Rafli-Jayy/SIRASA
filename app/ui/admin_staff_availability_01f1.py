@@ -6,6 +6,8 @@ from .admin_controller import ERRORS,error_message
 from ..services import staff_availability_service as service
 from ..services import staff_replacement_service as replacement
 from ..services import staff_multi_replacement_service as multi
+from ..services import staff_emergency_service as emergency
+from ..services import staff_emergency_impact_service as impact
 
 BACK=('back','Kembali')
 BREAD='Admin / Jadwal & Penugasan / Ketersediaan Petugas'
@@ -22,9 +24,11 @@ class StaffAvailabilityController:
         while True:
             try:
                 data=await self.call(service.snapshot)
-                action=await self.view.menu(Page('KETERSEDIAAN PETUGAS',cards=[('IZIN NORMAL',['Batas H-1 kalender WIB. Penugasan terdampak diperiksa sebelum izin disimpan.'])],choices=[('list','01  Daftar izin'),('add','02  Catat izin normal'),('revoke','03  Cabut izin mendatang'),BACK],breadcrumb=BREAD))
+                action=await self.view.menu(Page('KETERSEDIAAN PETUGAS',cards=[('KETERSEDIAAN',['Izin normal: H-1 kalender WIB. Darurat: hari ini sebelum shift mulai.','Penugasan terdampak diperiksa sebelum penyimpanan.'])],choices=[('list','01  Daftar izin'),('add','02  Catat izin normal'),('revoke','03  Cabut izin mendatang'),('emergency','04  Ketidaktersediaan darurat'),('impact','05  Periksa darurat saat shift'),BACK],breadcrumb=BREAD))
                 if action in (None,'back'): return
                 if action=='add': await self.add(data)
+                elif action=='emergency': await self.emergency()
+                elif action=='impact': await self.inspect_emergency()
                 elif action in ('list','revoke'): await self.records(data,action=='revoke')
             except ERRORS+(ValueError,) as exc:
                 await self.parent.message('KETERSEDIAAN PETUGAS',error_message(exc),error=True)
@@ -50,11 +54,46 @@ class StaffAvailabilityController:
             await self.replace_multiple(leave_plan,reason)
             return
         plan=await self.call(replacement.preview,leave_plan.staff_id,leave_plan.start,leave_plan.end)
+        await self.resolve_single(plan,reason)
+
+    async def emergency(self):
+        options=await self.call(emergency.options)
+        if not options:
+            await self.view.menu(Page("KETIDAKTERSEDIAAN DARURAT",cards=[("TIDAK ADA PENUGASAN",["Tidak ada penugasan aktif hari ini yang belum mulai.","Tidak ada data diubah."])],choices=[BACK],breadcrumb=BREAD))
+            return
+        v=await self.view.form("CATAT DARURAT HARI INI",[Field("assignment","Penugasan belum mulai",None,[(None,"Pilih ...")]+list(options)),Field("reason","Alasan darurat (tanpa detail medis)")])
+        if v is None:return
+        plan=await self.call(emergency.preview,v["assignment"],v["reason"])
+        await self.resolve_single(plan.resolution,plan.reason,emergency_plan=plan)
+
+    async def inspect_emergency(self):
+        options=await self.call(impact.options)
+        if not options:
+            await self.view.menu(Page('PEMERIKSAAN DARURAT SAAT SHIFT',cards=[('TIDAK ADA PENUGASAN',['Tidak ada penugasan hari ini yang sudah mulai atau kehadiran terbuka.','Tidak ada data diubah.'])],choices=[BACK],breadcrumb=BREAD))
+            return
+        v=await self.view.form('PILIH PENUGASAN DARURAT',[Field('assignment','Penugasan',None,[(None,'Pilih ...')]+list(options))])
+        if v is None:return
+        while True:
+            p=await self.call(impact.inspect,v['assignment'])
+            details=[f'#{p.assignment_id} · {p.staff_name} · {p.role}',
+                     f'{p.starts_at:%Y-%m-%d} · {p.shift_name} · {p.location}',
+                     f'{p.starts_at:%H:%M}–{p.ends_at:%H:%M} WIB · {p.phase}',
+                     f'Penugasan: {p.assignment_status} · Akun: {"AKTIF" if p.staff_active else "NONAKTIF"}',
+                     f'{p.attendance_status} · Kesiapan: {p.availability or "-"}']
+            counts=[f'Pendaftaran aktif: {p.counter_active} · Pemeriksaan aktif: {p.exam_active}',
+                    f'Panggilan/layanan terkait: {p.own_calls} · Klaim fasilitas: {p.facility_claims}',
+                    f'Kunjungan Poli terbuka: {p.clinic_visits} · Sesi Poli: {p.sessions}']
+            action=await self.view.menu(Page('DAMPAK DARURAT SAAT SHIFT',cards=[('PENUGASAN',details),('INDIKATOR DAMPAK',counts),('TINDAKAN DITAHAN',[p.decision,'Hanya baca; bukan persetujuan penggantian.',f'Snapshot {p.observed_at:%H:%M:%S} WIB.'])],choices=[BACK,('refresh','01  Periksa ulang')],breadcrumb=BREAD))
+            if action!='refresh':return
+
+    async def resolve_single(self,plan,reason,*,emergency_plan=None):
         s=plan.slot
         details=[f'{plan.leave.staff_name} · {plan.leave.role}',
                  f'{s.day} · {s.shift_name} · {s.location_name}',
                  f'Penugasan #{plan.assignment_id} · {plan.leave.start} s.d. {plan.leave.end} WIB',
                  f'Alasan: {reason}']
+        if emergency_plan is not None:
+            details.append('DARURAT HARI INI · H-1/H-8 dikecualikan; wajib sebelum shift.')
         choices=[BACK]
         if plan.candidates:
             best=plan.candidates[0]
@@ -65,7 +104,7 @@ class StaffAvailabilityController:
             details.append('Tidak ada kandidat memenuhi syarat. Hanya slot ini dapat ditutup.')
             choices.append(('close','01  Proses penutupan shift terkait'))
         details.extend(plan.blockers)
-        action=await self.view.menu(Page('PREVIEW DAMPAK IZIN',cards=[('PENUGASAN TERDAMPAK',details)],choices=choices,breadcrumb=BREAD))
+        action=await self.view.menu(Page('PREVIEW DARURAT' if emergency_plan is not None else 'PREVIEW DAMPAK IZIN',cards=[('PENUGASAN TERDAMPAK',details)],choices=choices,breadcrumb=BREAD))
         if action not in ('best','other','close'):return
         candidate=None
         if action=='best':candidate=plan.candidates[0]
@@ -76,9 +115,12 @@ class StaffAvailabilityController:
             if candidate is None:return
         closing=action=='close'
         changes=['Penugasan lama: DIBATALKAN','Override kebutuhan: 0 (slot ini saja)'] if closing else ['Penugasan lama: DIGANTIKAN',f'Pengganti: {candidate.name} · TERJADWAL']
-        confirm=await self.view.menu(Page('KONFIRMASI PENYELESAIAN IZIN',cards=[('PERIKSA',details[:4]+changes+['Izin: AKTIF','Tidak menghapus akun/riwayat atau membuka sesi pelayanan.']+([] if closing else ['Admin wajib memastikan pengganti bersedia bertugas.']))],choices=[BACK,('save','Ya, simpan perubahan')],breadcrumb=BREAD))
+        confirm=await self.view.menu(Page('KONFIRMASI DARURAT' if emergency_plan is not None else 'KONFIRMASI PENYELESAIAN IZIN',cards=[('PERIKSA',details[:(5 if emergency_plan is not None else 4)]+changes+['Izin: AKTIF','Tidak menghapus akun/riwayat atau membuka sesi pelayanan.']+([] if closing else ['Admin wajib memastikan pengganti bersedia bertugas.']))],choices=[BACK,('save','Ya, simpan perubahan')],breadcrumb=BREAD))
         if confirm!='save':return
-        result=await self.call(replacement.apply,plan,reason,replacement_id=None if closing else candidate.user_id,close=closing,confirmed=True)
+        if emergency_plan is None:
+            result=await self.call(replacement.apply,plan,reason,replacement_id=None if closing else candidate.user_id,close=closing,confirmed=True)
+        else:
+            result=await self.call(emergency.apply,emergency_plan,replacement_id=None if closing else candidate.user_id,close=closing,confirmed=True)
         msg=f'Izin #{result.period_id}; penugasan #{result.old_assignment_id} '+(f'DIBATALKAN; override #{result.override_id}.' if closing else f'DIGANTIKAN oleh #{result.replacement_id}.')
         await self.parent.message('PENUTUPAN TERSIMPAN' if closing else 'PENGGANTIAN BERHASIL',msg,success=True)
 
