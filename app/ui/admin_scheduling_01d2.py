@@ -46,8 +46,8 @@ class SchedulingController:
 
     async def choose(self):
         while True:
-            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('01D2 · KONFIGURASI AWAL',[
-                'Kelola shift dan kebutuhan mingguan mendatang.', 'Preview bukan jadwal terbit. Publikasi terbatas Loket/Poli.'])],
+            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('01E3 · KONFIGURASI PENJADWALAN',[
+                'Kelola shift dan kebutuhan mingguan mendatang.', 'Preview bukan jadwal terbit. Publikasi penugasan Loket/Poli/Dokter.'])],
                 choices=[('shifts','01  Master Shift'),('patterns','02  Kebutuhan Operasional'),('preview','03  Preview & Publikasi Terbatas'),BACK],breadcrumb=BREAD))
             if action in (None,'back'): return
             try:
@@ -138,6 +138,6 @@ class SchedulingController:
             await self.list_pages('PUBLIKASI DITOLAK',list(blockers));return
         count=sum(len(p.proposed_ids) for p in plan.slots if p.state=='USULAN')
         # No automatic submit from render/refresh. Preserve the exact confirmed preview.
-        if await self.confirm('PUBLIKASI TERBATAS',[f'{plan.begin} s.d. {plan.end} · {count} penugasan baru','Hanya Loket/Poli; bukan periode lengkap.','Untuk uji pengembangan, belum siap pelayanan.']):
+        if await self.confirm('PUBLIKASI TERBATAS',[f'{plan.begin} s.d. {plan.end} · {count} penugasan baru','Loket/Poli/Dokter; tidak membuka sesi Poli.','Untuk uji pengembangan, belum siap pelayanan.']):
             result=await self.call(publication.publish_week,plan,confirmed=True)
             await self.parent.message('PUBLIKASI TERBATAS',f'{len(result.assignment_ids)} penugasan disimpan.',success=True)

@@ -21,7 +21,7 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(repo,'lock_publication',lambda c: events.append('lock'))
     monkeypatch.setattr(svc.generator_repo,'existing_assignments',lambda c,b,e: ())
     # supply real begin/end properties for snapshot
-    monkeypatch.setattr(svc,'_load_week_snapshot',lambda c,s,d: events.append('snapshot') or SimpleNamespace(begin=plan.begin,end=plan.end))
+    monkeypatch.setattr(svc,'_load_week_snapshot',lambda c,s,d: events.append('snapshot') or SimpleNamespace(begin=plan.begin,end=plan.end,slots=tuple(p.slot for p in plan.slots)))
     monkeypatch.setattr(svc.generator_repo,'database_now',lambda c: NOW)
     monkeypatch.setattr(svc,'build_schedule_preview',lambda *a,**k: plan)
     def insert(c,**kwargs):
@@ -59,9 +59,9 @@ def test_outside_effective_existing_requires_review():
     assert svc.publication_blockers(run(slot(),existing=[duty(slot(loc=3),2)]))
 
 
-def test_doctor_even_if_mapping_provided_not_supported():
+def test_doctor_with_mapping_can_be_previewed_for_publication():
     p=run(slot(role='DOKTER'),mapping={1:[2]})
-    assert svc.publication_blockers(p)
+    assert not svc.publication_blockers(p)
 
 
 def test_role_and_confirmation_before_connection():
@@ -136,10 +136,12 @@ def test_repo_queries_and_parameterization():
     assert 'SHARE ROW EXCLUSIVE' in calls[2][0]
     assert 'staff_unavailability' in calls[3][0]
     assert repo.insert_assignment(conn,user_id=2,day=MON,shift_id=1,role='LOKET',location_id=1,actor_id=1)==42
-    assert calls[-1][1]==(2,MON,1,'LOKET',1,None,1)
+    assert calls[-1][1]==(2,MON,1,'LOKET',1,None,None,1)
     repo.insert_assignment(conn,user_id=7,day=MON,shift_id=1,role='POLI',location_id=3,actor_id=1)
-    assert calls[-1][1]==(7,MON,1,'POLI',None,3,1)
-    with pytest.raises(ValueError): repo.insert_assignment(conn,user_id=10,day=MON,shift_id=1,role='DOKTER',location_id=1,actor_id=1)
+    assert calls[-1][1]==(7,MON,1,'POLI',None,3,None,1)
+    repo.insert_assignment(conn,user_id=10,day=MON,shift_id=1,role='DOKTER',location_id=1,actor_id=1)
+    assert calls[-1][1]==(10,MON,1,'DOKTER',None,None,1,1)
+    with pytest.raises(ValueError): repo.insert_assignment(conn,user_id=1,day=MON,shift_id=1,role='ADMIN',location_id=1,actor_id=1)
     repo.log_assignment(conn,1,42); repo.notify_admin(conn)
     assert calls[-1][1]==('sirasa_ui_v1','ADMIN')
     assert not any(q.startswith(('DELETE','UPDATE','TRUNCATE','DROP','ALTER')) for q,_ in calls)

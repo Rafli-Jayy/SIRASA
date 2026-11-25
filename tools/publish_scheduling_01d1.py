@@ -1,4 +1,4 @@
-"""Preview dan simpan penugasan 01D1 melalui terminal; default read-only."""
+"""Preview dan simpan penugasan 01E3 (entry point lama) melalui terminal; default read-only."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ from app.utils.permissions import AccessDenied
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='SIRASA / Penugasan terbatas 01D1')
+    parser = argparse.ArgumentParser(description='SIRASA / Penugasan terbatas 01E3')
     parser.add_argument('--week', required=True, type=date.fromisoformat)
     parser.add_argument('--publish', action='store_true', help='Minta konfirmasi sebelum INSERT penugasan')
     args = parser.parse_args(argv)
@@ -23,14 +23,14 @@ def main(argv=None):
     try:
         session = login(input('Username Admin: '), getpass('Password: '))
         plan = preview_week(session, args.week)
-        print(f'\nSIRASA / PENUGASAN 01D1 — {plan.begin} s.d. {plan.end}')
+        print(f'\nSIRASA / PENUGASAN 01E3 — {plan.begin} s.d. {plan.end}')
         for p in plan.slots:
             s = p.slot
             print(f'{s.day} | {s.duty_type} | {s.shift_name} | {s.location_name} | {p.state}')
             print(f'  Existing: {list(p.existing_ids)} | Usulan ID: {list(p.proposed_ids)}')
             for reason in p.reasons:
                 print(f'  - {reason}')
-        print('Lingkup: penugasan Loket/Poli saja; bukan periode operasional lengkap.')
+        print('Lingkup: penugasan Loket/Poli/Dokter; bukan periode operasional lengkap.')
         for note in plan.notes:
             print(f'- {note}')
         blockers = publication_blockers(plan)
@@ -45,7 +45,7 @@ def main(argv=None):
             return 0
         count = sum(len(p.proposed_ids) for p in plan.slots)
         print(f'Akan menyimpan {count} penugasan nyata; penugasan lama tetap utuh.')
-        print('Tidak membuka sesi Poli atau membuat jadwal Dokter.')
+        print('Tidak membuka sesi Poli atau mengaktifkan pelayanan Dokter.')
         if input('Ketik SIMPAN untuk menyetujui, atau Enter untuk batal: ').strip() != 'SIMPAN':
             print('Dibatalkan; tidak ada data diubah.')
             return 0

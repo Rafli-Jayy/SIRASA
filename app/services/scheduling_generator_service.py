@@ -101,7 +101,7 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
                            existing: Iterable[ExistingDuty] = (),
                            doctor_room_eligibility: Mapping[int, Iterable[int]] | None = None,
                            holidays: Iterable[date] = ()) -> SchedulePreview:
-    """Pure preview. Optional verified room→staff mapping is NOT persisted in 01C.
+    """Pure preview. Optional verified room→staff mapping comes from the caller.
 
     Holiday dates, if supplied, are external scenario inputs only. All existing
     assignments remain untouched; conflicts require manual review. No reserve,
@@ -232,12 +232,20 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
     return SchedulePreview(inputs.begin, inputs.end, tuple(result[_key(s)] for s in slots), tuple(notes))
 
 
+def _doctor_mapping(conn, inputs):
+    """Use the same transaction snapshot as demand and existing assignments."""
+    if any(s.duty_type == 'DOKTER' for s in inputs.slots):
+        return repo.doctor_room_eligibility(conn)
+    return None
+
+
 def _preview_on_connection(conn, session, week_day):
     # Reuses 01B authorization and repeatable-read/read-only transaction.
     inputs = _read_week_on_connection(conn, session, week_day)
     now = repo.database_now(conn)
     duties = tuple(_duty_from_row(row) for row in repo.existing_assignments(conn, inputs.begin, inputs.end))
-    return build_schedule_preview(inputs, now=now, existing=duties)
+    return build_schedule_preview(inputs, now=now, existing=duties,
+                                  doctor_room_eligibility=_doctor_mapping(conn, inputs))
 
 
 def preview_week(session, week_day):

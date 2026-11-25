@@ -117,13 +117,18 @@ class AdminController:
             raise admin.AdminValidationError('Fitur pengelolaan jadwal dan shift telah dihapus.')
         while True:
             choices=[('list','Lihat daftar '+LABELS[kind]),('create','Tambah '+LABELS[kind])]
-            if kind=='users': choices.append(('status','Aktifkan / Nonaktifkan akun'))
+            if kind=='users':
+                choices.append(('status','Aktifkan / Nonaktifkan akun'))
+                choices.append(('doctor_eligibility','Kualifikasi Dokter'))
             action=await self.view.menu(await asyncio.to_thread(self.context_page,kind,LABELS[kind].upper(),choices+[BACK]))
             if action in (None,'back'): return
             try:
                 if action=='list': await self.records(kind)
                 elif action=='create': await self.create(kind)
                 elif action=='status': await self.status()
+                elif action=='doctor_eligibility' and kind=='users':
+                    from .admin_doctor_eligibility import DoctorEligibilityController
+                    await DoctorEligibilityController(self).choose()
             except ERRORS as exc: await self.message('OPERASI TIDAK BERHASIL',error_message(exc),error=True)
 
     def record_columns(self,kind):

@@ -15,19 +15,21 @@ def lock_publication(conn):
         cur.execute('LOCK TABLE sirasa.duty_assignments IN SHARE ROW EXCLUSIVE MODE')
         cur.execute('''LOCK TABLE sirasa.users, sirasa.shifts, sirasa.counters,
             sirasa.clinics, sirasa.rooms, sirasa.operational_weekly_demands,
-            sirasa.operational_day_overrides, sirasa.staff_unavailability IN SHARE MODE''')
+            sirasa.operational_day_overrides, sirasa.staff_unavailability,
+            sirasa.doctor_clinic_eligibility IN SHARE MODE''')
 
 
 def insert_assignment(conn, *, user_id, day, shift_id, role, location_id, actor_id):
-    if role not in ('LOKET', 'POLI'):
-        raise ValueError('01D1 hanya mendukung penugasan Loket/Poli.')
+    if role not in ('LOKET', 'POLI', 'DOKTER'):
+        raise ValueError('Role penugasan tidak didukung.')
     with conn.cursor() as cur:
         cur.execute('''INSERT INTO sirasa.duty_assignments
-            (user_id, work_date, shift_id, duty_type, counter_id, clinic_id,
+            (user_id, work_date, shift_id, duty_type, counter_id, clinic_id, room_id,
              created_by, status)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,'TERJADWAL') RETURNING id''',
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'TERJADWAL') RETURNING id''',
             (user_id, day, shift_id, role, location_id if role == 'LOKET' else None,
-             location_id if role == 'POLI' else None, actor_id))
+             location_id if role == 'POLI' else None,
+             location_id if role == 'DOKTER' else None, actor_id))
         return int(cur.fetchone()[0])
 
 
@@ -37,7 +39,7 @@ def log_assignment(conn, actor_id, assignment_id):
             (actor_user_id, action, entity_name, entity_id, reason)
             VALUES (%s,%s,%s,%s,%s)''',
             (actor_id, 'CREATE', 'duty_assignments', assignment_id,
-             'SCHED-01D1: penugasan Loket/Poli disetujui ADMIN dari preview tervalidasi'))
+             'SCHED-01E3: penugasan disetujui ADMIN dari preview tervalidasi'))
 
 
 def notify_admin(conn):

@@ -1,7 +1,7 @@
 """01D1 — persetujuan eksplisit, re-preview dengan lock, insert atomik.
 
-Hanya penugasan Loket/Poli. Bukan publikasi periode operasional lengkap:
-spesialisasi dokter, libur persisten, shift harian dan sesi belum terintegrasi.
+01E3: Loket/Poli/Dokter dengan kualifikasi efektif. Bukan publikasi
+periode operasional lengkap: libur persisten, shift harian dan sesi belum terintegrasi.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from ..repositories import scheduling_publication_repo as repo
 from ..repositories import scheduling_generator_repo as generator_repo
 from ..utils.permissions import require_role
 from .scheduling_generator_service import (SchedulePreview, build_schedule_preview,
-                                           _duty_from_row, preview_week)
+                                           _duty_from_row, _doctor_mapping, preview_week)
 from .scheduling_inputs_service import _load_week_snapshot
 from .scheduling_rules import validate_normal_change, week_bounds
 
@@ -42,8 +42,8 @@ def publication_blockers(preview: SchedulePreview) -> tuple[str, ...]:
         if p.state not in allowed:
             reasons.append(f'{label}: {p.state}; selesaikan masalah sebelum publikasi.')
         if p.state == 'USULAN':
-            if s.duty_type not in ('LOKET','POLI'):
-                reasons.append(f'{label}: 01D1 belum mendukung Dokter.')
+            if s.duty_type not in ('LOKET','POLI','DOKTER'):
+                reasons.append(f'{label}: role tidak didukung.')
             if not p.proposed_ids or s.window is None or len(p.existing_ids)+len(p.proposed_ids) != s.needed:
                 reasons.append(f'{label}: usulan tidak lengkap.')
         elif p.proposed_ids:
@@ -66,7 +66,9 @@ def _publish_on_connection(conn, session, expected):
     repo.lock_publication(conn)
     inputs = _load_week_snapshot(conn, session, expected.begin)
     existing = tuple(_duty_from_row(r) for r in generator_repo.existing_assignments(conn, inputs.begin, inputs.end))
-    actual = build_schedule_preview(inputs, now=generator_repo.database_now(conn), existing=existing)
+    mapping = _doctor_mapping(conn, inputs)
+    actual = build_schedule_preview(inputs, now=generator_repo.database_now(conn), existing=existing,
+                                    doctor_room_eligibility=mapping)
     if actual != expected:
         raise PublicationError('Data/waktu penjadwalan berubah. Buat dan konfirmasi preview baru.')
     _require_publishable(actual)
@@ -79,6 +81,9 @@ def _publish_on_connection(conn, session, expected):
         windows.append(s.window)
         validate_normal_change(generator_repo.database_now(conn), new=s.window)
         for uid in p.proposed_ids:
+            # Defense in depth: never insert a doctor outside the locked mapping.
+            if s.duty_type == 'DOKTER' and (mapping is None or uid not in mapping.get(s.location_id, ())):
+                raise PublicationError('Kualifikasi Dokter tidak sesuai ruang; preview ulang.')
             assignment_id = repo.insert_assignment(conn, user_id=uid, day=s.day,
                 shift_id=s.shift_id, role=s.duty_type, location_id=s.location_id,
                 actor_id=session.user_id)
