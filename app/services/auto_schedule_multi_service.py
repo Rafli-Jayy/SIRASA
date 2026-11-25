@@ -15,6 +15,7 @@ from ..repositories import auto_schedule_multi_repo as repo
 from ..utils.permissions import require_role
 from .admin_service import AdminValidationError, _authorize
 from . import auto_schedule_service as single
+from .staff_availability_planning_02c import (normalize_exceptions, affected_assignment_ids)
 
 ROLES = ('LOKET', 'POLI', 'DOKTER')
 _LOCATION = {'LOKET': 'counter_id', 'POLI': 'clinic_id', 'DOKTER': 'room_id'}
@@ -153,6 +154,7 @@ def _slot_plan(params, snap, daily, role, day, shift, loc, needed):
     snapshot = {
         'users': snap['users'], 'shifts': [shift], 'locations': [loc],
         'daily': daily, 'weekly': snap['weekly'], 'sessions': snap['sessions'],
+        'unavailability': snap.get('unavailability', ()),
     }
     return single.propose(sub, snapshot)
 
@@ -165,6 +167,11 @@ def propose(params: MultiParams, snap: dict) -> MultiPlan:
     rooms = _active(snap['rooms'])
     users = snap['users']
     issues = []
+    exceptions = normalize_exceptions(snap.get('unavailability', ()))
+    affected = affected_assignment_ids(snap['daily'], exceptions, params.begin, params.end)
+    if affected:
+        issues.append('PERLU PENGGANTI: penugasan #' + ', #'.join(map(str, affected)) +
+                      ' terdampak pengecualian petugas. Perbaiki dulu melalui Kelola Jadwal.')
     missing = []
     new = []
     daily = list(snap['daily'])  # copy; jangan ubah snapshot original

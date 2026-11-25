@@ -21,8 +21,9 @@ from .menu_admin import LABELS, _record_label, _db_error_message
 from . import admin_monitor, admin_dashboards
 from .admin_schedule import ScheduleController
 from .admin_auto_schedule import AutoScheduleController
+from ..services.staff_availability_rules_02a import AvailabilityRuleError
 
-ERRORS=(admin.AdminValidationError, PasswordPolicyError, CryptoDependencyError,
+ERRORS=(admin.AdminValidationError, AvailabilityRuleError, PasswordPolicyError, CryptoDependencyError,
         ConfigurationError, DatabaseDependencyError, DatabaseConnectionError, PsycopgError)
 GROUPS={'facilities':('Manajemen Fasilitas',('counters','clinics','rooms')),
         'schedules':('Jadwal & Penugasan',('shifts','weekly','daily'))}
@@ -75,10 +76,8 @@ class AdminController:
     async def run(self):
         try:
             if self.session.role!='ADMIN': raise AccessDenied('Akses khusus Admin.')
-            try:
-                await ScheduleController(self).auto()
-            except ERRORS as exc:
-                await self.message('GENERATE JADWAL OTOMATIS',error_message(exc),error=True)
+            # Login ADMIN hanya membuka dashboard. Penjadwalan membutuhkan
+            # tindakan eksplisit melalui menu, preview, dan konfirmasi.
             while True:
                 action=await self.view.menu(await asyncio.to_thread(self.dashboard),load=self.dashboard)
                 if action in (None,'logout'): return
@@ -332,9 +331,11 @@ class AdminController:
                 card_kinds=card_kinds,
                 card_bands=card_bands,
                 choices=[
+                    ('recurring', 'Jadwal Mingguan Berulang'),
                     ('auto', 'Buat Jadwal Otomatis'),
                     ('list', 'Lihat Jadwal Petugas per Hari'),
                     ('manage', 'Kelola & Perbaiki Jadwal'),
+                    ('availability', 'Ketersediaan Petugas'),
                     ('settings', 'Pengaturan Jadwal'),
                     BACK,
                 ],
@@ -349,13 +350,19 @@ class AdminController:
 
             if selected in (None, 'back'):
                 return
-            if selected == 'auto':
+            if selected == 'recurring':
+                from .admin_weekly_recurring_03 import WeeklyRecurringController
+                await WeeklyRecurringController(self).run()
+            elif selected == 'auto':
                 await AutoScheduleController(self).run()
             elif selected == 'list':
                 await lihat_jadwal()
             elif selected == 'manage':
                 from .admin_schedule_manage import ScheduleManageController
                 await ScheduleManageController(self).run()
+            elif selected == 'availability':
+                from .admin_staff_availability_02c import StaffAvailabilityController
+                await StaffAvailabilityController(self).run()
             elif selected == 'settings':
                 await pengaturan_jadwal()
 

@@ -1,10 +1,11 @@
 """Snapshot/persistensi untuk AUTO-SCHEDULE-003. Tidak mengubah skema SQL."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 from . import admin_repo, schedule_repo
 from .auto_schedule_repo import _rooms
+from . import staff_availability_repo_02b as availability_repo
 
 
 def snapshot(connection, begin, end):
@@ -17,6 +18,9 @@ def snapshot(connection, begin, end):
         'clinics': admin_repo.list_records(connection, 'clinics'),
         'rooms': _rooms(connection),
         'daily': schedule_repo.daily(connection, begin - timedelta(days=7), end),
+        'unavailability': availability_repo.active_in_period(
+            connection, datetime.combine(begin, time.min),
+            datetime.combine(end + timedelta(days=1), time.min)),
         'weekly': schedule_repo.weekly(connection, begin, end),
         'sessions': schedule_repo.sessions(connection, begin, end),
     }
@@ -24,6 +28,8 @@ def snapshot(connection, begin, end):
 
 def lock_for_generate(connection):
     schedule_repo.lock_generation(connection)
+    with connection.cursor() as cur:
+        cur.execute('LOCK TABLE sirasa.staff_unavailability IN SHARE MODE')
 
 
 def save_assignment(connection, item, actor_id):

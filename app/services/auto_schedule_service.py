@@ -14,6 +14,9 @@ from ..repositories import auto_schedule_repo as repo
 from ..utils.permissions import require_role
 from .admin_service import AdminValidationError, _authorize, _date
 from .schedule_service import bounds
+from .staff_availability_planning_02c import (
+    normalize_exceptions, eligible_for_slot, affected_assignment_ids,
+)
 
 ROLES = ('LOKET', 'POLI', 'DOKTER')
 _LOCATION_FIELD = {'LOKET':'counter_id', 'POLI':'clinic_id', 'DOKTER':'room_id'}
@@ -168,6 +171,11 @@ def propose(params: Params, snapshot: dict) -> Plan:
                         and (not params.location_id or l['id']==params.location_id)),
                        key=lambda l:(l['name'], l['id']))
     issues = []
+    exceptions = normalize_exceptions(snapshot.get('unavailability', ()))
+    affected = affected_assignment_ids(snapshot['daily'], exceptions, params.begin, params.end)
+    if affected:
+        issues.append('PERLU PENGGANTI: penugasan #' + ', #'.join(map(str, affected)) +
+                      ' terdampak pengecualian petugas. Tinjau sebelum generate.')
     if not staff: issues.append(f'Tidak ada petugas {role} aktif.')
     if not shifts: issues.append('Tidak ada shift aktif.')
     if not locations: issues.append(f'Tidak ada lokasi {role} aktif.')
@@ -260,7 +268,9 @@ def propose(params: Params, snapshot: dict) -> Plan:
                         continue
                     eligible = [u for u in staff if _allowed_for_staff(
                         u['id'],day,shift['start_time'],shift['end_time'],
-                        all_tasks,params.max_days,params.rest_hours)]
+                        all_tasks,params.max_days,params.rest_hours)
+                        and eligible_for_slot(u['id'], day, shift['start_time'],
+                                              shift['end_time'], exceptions)]
                     if not eligible:
                         missing.append(f'{day} · {shift["name"]} · {loc["name"]}: petugas tidak mencukupi.')
                         continue

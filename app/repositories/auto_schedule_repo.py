@@ -1,9 +1,10 @@
 """Pembacaan dan penyimpanan generator otomatis; SQL hanya di repository."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 from . import admin_repo, schedule_repo
+from . import staff_availability_repo_02b as availability_repo
 
 
 def snapshot(connection, begin, end, role):
@@ -20,6 +21,9 @@ def snapshot(connection, begin, end, role):
         'locations': locations,
         # Baca 7 hari sebelumnya: batas hari kerja dan jeda shift tidak buta di awal periode.
         'daily': schedule_repo.daily(connection, begin - timedelta(days=7), end),
+        'unavailability': availability_repo.active_in_period(
+            connection, datetime.combine(begin, time.min),
+            datetime.combine(end + timedelta(days=1), time.min)),
         'weekly': schedule_repo.weekly(connection, begin, end),
         'sessions': schedule_repo.sessions(connection, begin, end) if role == 'DOKTER' else [],
     }
@@ -38,6 +42,9 @@ def _rooms(connection):
 def lock_for_generate(connection):
     """Gunakan kunci yang sama dengan generator mingguan lama."""
     schedule_repo.lock_generation(connection)
+    # Mencegah perubahan pengecualian saat recheck -> INSERT penugasan.
+    with connection.cursor() as cur:
+        cur.execute('LOCK TABLE sirasa.staff_unavailability IN SHARE MODE')
 
 
 def save_assignment(connection, item, admin_id):
