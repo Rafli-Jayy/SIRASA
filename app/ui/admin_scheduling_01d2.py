@@ -48,12 +48,15 @@ class SchedulingController:
         while True:
             action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('01E3 · KONFIGURASI PENJADWALAN',[
                 'Kelola shift dan kebutuhan mingguan mendatang.', 'Preview bukan jadwal terbit. Publikasi penugasan Loket/Poli/Dokter.'])],
-                choices=[('shifts','01  Master Shift'),('patterns','02  Kebutuhan Operasional'),('preview','03  Preview & Publikasi Terbatas'),BACK],breadcrumb=BREAD))
+                choices=[('shifts','01  Master Shift'),('patterns','02  Kebutuhan Operasional'),('preview','03  Preview & Publikasi Terbatas'),('availability','04  Ketersediaan Petugas'),BACK],breadcrumb=BREAD))
             if action in (None,'back'): return
             try:
                 if action=='shifts': await self.shifts()
                 elif action=='patterns': await self.patterns()
                 elif action=='preview': await self.preview()
+                elif action=='availability':
+                    from .admin_staff_availability_01f1 import StaffAvailabilityController
+                    await StaffAvailabilityController(self.parent).choose()
             except ERRORS+(ValueError,) as exc:
                 await self.parent.message('PENJADWALAN',error_message(exc),error=True)
 
