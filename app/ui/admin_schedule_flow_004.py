@@ -1,4 +1,5 @@
 """UI-FLOW-002: one task, direct selection, optional detail, explicit save."""
+from ..services.scheduling_rules import format_shift_clock
 from datetime import date,timedelta
 from .admin_workspace import Field
 from .admin_schedule_layout import (schedule_page as Page, WEEK_COLUMNS, DAY_COLUMNS,
@@ -21,7 +22,7 @@ def period_label(days):
 def proposal_summary(plan):
     """One short summary per shift; complete reasons remain in the detail view."""
     rows=[]
-    labels={'DIPERTAHANKAN':'Jadwal lama tetap','BELUM DIATUR':'Jam belum dipilih',
+    labels={'LIBUR':'Hari libur','DIPERTAHANKAN':'Jadwal lama tetap','BELUM DIATUR':'Jam belum dipilih',
             'TIDAK ADA SHIFT RUTIN':'Tidak ada pelayanan','LEWAT':'Tanggal lewat',
             'PERLU DIKELOLA':'Tidak dapat ditambah','PERLU DIPERIKSA':'Jam perlu diperiksa',
             'BELUM ADA USULAN':'Tidak ada usulan','ADA USULAN':'Usulan baru'}
@@ -35,7 +36,7 @@ def proposal_summary(plan):
             outcome=(f'L {counts[0]} / P {counts[1]} / D {counts[2]}')
             if missing: outcome+=f' · {missing} tidak terisi'
             if s.reason: outcome+=' · tidak ada usulan' if not any(counts) else ' · ada catatan'
-            rows.append(f'  {s.shift.name} {s.shift.start:%H:%M}–{s.shift.end:%H:%M} | {outcome}')
+            rows.append(f'  {s.shift.name} {s.shift.start:%H:%M}–{format_shift_clock(s.shift.end, end=True)} | {outcome}')
     return rows
 
 
@@ -134,7 +135,7 @@ class ScheduleFlowController:
     async def work(self,request,*,special=False):
         if special:
             initial=await self.parent.call(flow.preview,request)
-            if initial.days[0].state=='DIPERTAHANKAN':
+            if initial.days[0].state in ('DIPERTAHANKAN','LIBUR'):
                 await self.show_existing(initial.days[0]);return
             request=await self.configure(request,request.days,initial_plan=initial)
             if request is None:return
@@ -155,7 +156,7 @@ class ScheduleFlowController:
 
     async def show(self,plan):
         usable=flow.saveable(plan);names=dict(plan.names)
-        targets=tuple(d.day for d in plan.days if d.state not in ('DIPERTAHANKAN','LEWAT','PERLU DIKELOLA'))
+        targets=tuple(d.day for d in plan.days if d.state not in ('DIPERTAHANKAN','LIBUR','LEWAT','PERLU DIKELOLA'))
         rows=proposal_summary(plan)
         unallocated=sum(f.user_id is None for d in usable for s in d.shifts for f in s.facilities)
         unavailable_shifts=sum(not any(f.user_id is not None for f in s.facilities) for d in plan.days for s in d.shifts)
@@ -219,6 +220,7 @@ class ScheduleCalendarController:
 
     @staticmethod
     def day_status(report,day):
+        if day in dict(report.holidays):return 'Hari libur'
         rows=report.on(day)
         n=sum(s.status!='DITUTUP' and bool(s.active) for s in rows)
         if n:return f'{n} shift terjadwal'
@@ -260,6 +262,7 @@ class ScheduleCalendarController:
         while True:
             report=await self.parent.call(calendar.read_week,day)
             shifts=report.on(day)
+            holiday=day in dict(report.holidays)
             cards=[]
             if saved:cards.append(('JADWAL BERHASIL DISIMPAN',[f'{len(saved.assignment_ids)} penugasan baru.']))
             if closed:cards.append(('SHIFT DITUTUP',[f'{closed[0]} shift · {closed[1]} penugasan dibatalkan.']))
@@ -267,20 +270,25 @@ class ScheduleCalendarController:
             metric_index = len(cards)
             cards.append((f'{DAYS[day.weekday()]}, {day:%d/%m/%Y}', [] if shifts else [self.day_status(report,day)]))
             choices=[(('shift',s.shift_id),f'Kelola {s.label}') for s in shifts]
-            if day<report.observed_at.date():notice='Tanggal sudah berlalu; hanya dapat dilihat.'
+            if holiday:notice='Hari libur resmi; jadwal lama tidak diaktifkan.'
+            elif day<report.observed_at.date():notice='Tanggal sudah berlalu; hanya dapat dilihat.'
             elif shifts:
                 if all(s.daily_id is not None for s in shifts) and any(s.status=='TERBUKA' and s.active for s in shifts):
                     choices.append(('append','Tambah shift'))
-                    notice='Ubah jam dan hari libur belum tersedia.'
+                    notice='Ubah jam melalui detail shift.'
                 else:notice='Penambahan shift belum tersedia untuk jadwal lama atau hari yang ditutup.'
             elif day in report.protected:notice='Jadwal perlu pemeriksaan sebelum dibuat.'
             else:
                 choices.append(('create','Buat jadwal tanggal ini'));notice=''
             opened=[s for s in shifts if s.status=='TERBUKA']
-            if (day>=report.observed_at.date() and len(opened)>1
+            if (not holiday and day>=report.observed_at.date() and len(opened)>1
                 and all(s.daily_id is not None and s.status in ('TERBUKA','DITUTUP') for s in shifts)
                 and all(report.observed_at<=s.deadline for s in opened)):
                 choices.append(('close_day','Tutup semua shift'))
+            if day>=report.observed_at.date():
+                if holiday:
+                    choices.append(('replan_holiday','Susun ulang & batalkan libur') if shifts else ('cancel_holiday','Batalkan hari libur'))
+                elif all(s.daily_id is not None for s in shifts):choices.append(('holiday','Tetapkan hari libur'))
             action=await self.view.menu(Page('JADWAL HARIAN',cards=cards,card_metrics={metric_index:metrics},
                 table_columns=DAY_COLUMNS if shifts else [],table_rows=table_rows,
                 choices=choices+[BACK],notice=notice,breadcrumb=CAL_BREAD))
@@ -289,6 +297,12 @@ class ScheduleCalendarController:
             if action=='close_day':
                 closed=await self.close_day(day)
                 if closed is not None:saved=None
+            elif action=='holiday':
+                if await self.set_holiday(day):saved=None
+            elif action=='replan_holiday':
+                if await self.replan_holiday(day):saved=None
+            elif action=='cancel_holiday':
+                if await self.cancel_holiday(day):saved=None
             elif action=='create':
                 creator=ScheduleFlowController(self.parent,return_to_day=True)
                 await creator.work(flow.Request((day,)),special=True)
@@ -298,6 +312,52 @@ class ScheduleCalendarController:
                 if result is not None:saved=result
             elif isinstance(action,tuple) and action[0]=='shift':await self.shift(day,action[1])
 
+    async def set_holiday(self,day):
+        from ..services import holiday_service as holidays
+        value=await self.view.form('TETAPKAN HARI LIBUR',[Field('reason','Alasan hari libur','')])
+        if value is None:return False
+        try:
+            plan=await self.parent.call(holidays.preview,day,value['reason'])
+            lines=[f'{day:%d/%m/%Y}',f'{len(plan.closures)} shift ditutup.',
+                f'{plan.assignment_count} penugasan dibatalkan.',f'Alasan: {plan.reason}',
+                f'Batas: {plan.deadline:%d/%m/%Y %H:%M} WIB',
+                'Riwayat tetap ada. Generator melewati tanggal ini.']
+            action=await self.view.menu(Page('KONFIRMASI HARI LIBUR',cards=[('DAMPAK',lines)],choices=[('confirm','Tetapkan hari libur'),BACK],breadcrumb=CAL_BREAD))
+            if action!='confirm':return False
+            await self.parent.call(holidays.save,plan,confirmed=True)
+        except ValueError as exc:
+            await self.view.menu(Page('HARI LIBUR BELUM DITETAPKAN',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return False
+        return True
+
+    async def cancel_holiday(self,day):
+        from ..services import holiday_service as holidays
+        value=await self.view.form('BATALKAN HARI LIBUR',[Field('reason','Alasan pembatalan','')])
+        if value is None:return False
+        try:
+            plan=await self.parent.call(holidays.preview_cancel,day,value['reason'])
+            lines=[f'{day:%d/%m/%Y}',f'Libur awal: {plan.original_reason}',f'Alasan: {plan.reason}',
+                f'Batas: {plan.deadline:%d/%m/%Y %H:%M} WIB',
+                'Tidak membuat jadwal otomatis. Susun dan validasi jadwal baru secara eksplisit.']
+            action=await self.view.menu(Page('KONFIRMASI PEMBATALAN LIBUR',cards=[('DAMPAK',lines)],choices=[('confirm','Batalkan hari libur'),BACK],breadcrumb=CAL_BREAD))
+            if action!='confirm':return False
+            await self.parent.call(holidays.save_cancel,plan,confirmed=True)
+        except ValueError as exc:
+            await self.view.menu(Page('LIBUR BELUM DIBATALKAN',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return False
+        return True
+
+    async def replan_holiday(self,day):
+        from ..services import holiday_replan_service as replan
+        value=await self.view.form('SUSUN ULANG HARI LIBUR',[Field('reason','Alasan pembatalan','')])
+        if value is None:return False
+        try:
+            plan=await self.parent.call(replan.preview,day,value['reason'])
+            action=await self.view.menu(Page('KONFIRMASI ATOMIC REPLAN',cards=[('RENCANA PEMBUKAAN',plan.lines())],choices=[('confirm','Simpan dan batalkan libur'),BACK],breadcrumb=CAL_BREAD))
+            if action!='confirm':return False
+            await self.parent.call(replan.save,plan,confirmed=True)
+        except ValueError as exc:
+            await self.view.menu(Page('HARI TETAP LIBUR',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return False
+        return True
+
     async def close_day(self,day):
         from ..services import day_closure_service as closure
         result=await self.view.form('TUTUP SEMUA SHIFT',[Field('reason','Alasan penutupan','')])
@@ -306,7 +366,7 @@ class ScheduleCalendarController:
             plan=await self.parent.call(closure.preview,day,result['reason'])
         except ValueError as exc:
             await self.view.menu(Page('JADWAL BELUM DITUTUP',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return None
-        lines=[f'{day:%d/%m/%Y}',*[f'{p.shift.label} · {p.shift.start:%H:%M}–{p.shift.end:%H:%M}' for p in plan.plans],
+        lines=[f'{day:%d/%m/%Y}',*[f'{p.shift.label} · {p.shift.start:%H:%M}–{format_shift_clock(p.shift.end, end=True)}' for p in plan.plans],
                f'{len(plan.assignment_ids)} penugasan akan dibatalkan.',
                f'{plan.changed_slots} kebutuhan fasilitas menjadi nol.',f'Alasan: {plan.reason}',
                'Riwayat tetap ada. Ini penutupan normal, bukan hari libur resmi.']
@@ -323,9 +383,9 @@ class ScheduleCalendarController:
             try:opt=await self.parent.call(addition.options,day)
             except ValueError as exc:
                 await self.view.menu(Page('TAMBAH SHIFT PELAYANAN',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return None
-            old=[f'{s.label} | {s.start:%H:%M}–{s.end:%H:%M} | {s.display_status}' for s in opt.existing]
+            old=[f'{s.label} | {s.start:%H:%M}–{format_shift_clock(s.end, end=True)} | {s.display_status}' for s in opt.existing]
             blocked=[f'{c.shift.name}: {c.reason}' for c in opt.candidates if c.reason and not any(s.shift_id==c.shift.shift_id for s in opt.existing)]
-            choices=[(c.shift.shift_id,f'{c.shift.name} | {c.shift.start:%H:%M}–{c.shift.end:%H:%M}') for c in opt.candidates if not c.reason]
+            choices=[(c.shift.shift_id,f'{c.shift.name} | {c.shift.start:%H:%M}–{format_shift_clock(c.shift.end, end=True)}') for c in opt.candidates if not c.reason]
             # Tuple keys keep renderer numbering and action semantics consistent.
             choices=[(('add',sid),label) for sid,label in choices]
             cards=[('SHIFT YANG SUDAH ADA',[str(day),*old])]
@@ -337,7 +397,7 @@ class ScheduleCalendarController:
             d=plan.proposal;names=dict(plan.names)
             selected=flow.proposed(d);missing=sum(f.user_id is None for s in d.shifts for f in s.facilities)
             counts=[sum(f.role==r for _,f in selected) for r in ('LOKET','POLI','DOKTER')]
-            lines=[str(day),f'{d.shifts[0].shift.name} | {d.shifts[0].shift.start:%H:%M}–{d.shifts[0].shift.end:%H:%M}' if d.shifts else d.state,
+            lines=[str(day),f'{d.shifts[0].shift.name} | {d.shifts[0].shift.start:%H:%M}–{format_shift_clock(d.shifts[0].shift.end, end=True)}' if d.shifts else d.state,
                    f'{counts[0]} Loket · {counts[1]} Poli · {counts[2]} Dokter',f'{missing} fasilitas tidak terisi.',*d.notes,*(s.reason for s in d.shifts if s.reason),
                    'Jadwal lama tidak berubah.']
             if plan.options.index is not None:lines.append(f'Nomor shift baru: {plan.options.index:02d}.')
@@ -360,17 +420,21 @@ class ScheduleCalendarController:
             s=next((s for s in report.on(day) if s.shift_id==shift_id),None)
             if s is None:return
             l,p,d=s.counts
-            lines=[str(day),f'{s.start:%H:%M}–{s.end:%H:%M} WIB · {s.display_status}',f'Loket: {l} petugas · Poli: {p} petugas · Dokter: {d} petugas',f'Batas perubahan normal: {s.deadline:%d/%m/%Y %H:%M} WIB']
+            lines=[str(day),f'{s.start:%H:%M}–{format_shift_clock(s.end, end=True)} WIB · {s.display_status}',f'Loket: {l} petugas · Poli: {p} petugas · Dokter: {d} petugas',f'Batas perubahan normal: {s.deadline:%d/%m/%Y %H:%M} WIB']
             if s.index is None:lines.append('Nomor shift harian belum ditetapkan.')
             if s.period_status=='DRAFT':lines.append('Penugasan tersimpan; periode belum terbit resmi.')
             choices=[('staff','Lihat penugasan petugas')]
-            if s.daily_id is not None and s.status=='TERBUKA' and report.observed_at<=s.deadline:
+            if day not in dict(report.holidays) and s.daily_id is not None and s.status=='TERBUKA' and report.observed_at<=s.deadline:
+                choices.append(('edit_time','Ubah jam shift'))
                 choices.append(('close','Tutup shift'))
-            action=await self.view.menu(Page(f'KELOLA {s.label.upper()}',cards=[('DETAIL SHIFT',lines)],choices=choices+[BACK],notice='Perubahan jam dan fasilitas belum tersedia.',breadcrumb=CAL_BREAD))
+            action=await self.view.menu(Page(f'KELOLA {s.label.upper()}',cards=[('DETAIL SHIFT',lines)],choices=choices+[BACK],breadcrumb=CAL_BREAD))
             if action in (None,'back'):return
             if action=='staff':
                 details=[f"{a['full_name']} · {a['duty_type']} · {a['location']} · {a['status']}" for a in s.assignments]
                 await self.view.menu(Page('PENUGASAN PETUGAS',cards=[(s.label,details or ['Belum ada petugas.'])],choices=[BACK],breadcrumb=CAL_BREAD))
+            elif action=='edit_time':
+                from .admin_shift_time_edit import edit
+                await edit(self,s,CAL_BREAD)
             elif action=='close':
                 await self.close_shift(s)
 
@@ -382,7 +446,7 @@ class ScheduleCalendarController:
             plan=await self.parent.call(closure.preview,shift.day,shift.daily_id,result['reason'])
         except ValueError as exc:
             await self.view.menu(Page('SHIFT BELUM DITUTUP',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return
-        lines=[f'{shift.day:%d/%m/%Y} · {shift.label}',f'{shift.start:%H:%M}–{shift.end:%H:%M} WIB',
+        lines=[f'{shift.day:%d/%m/%Y} · {shift.label}',f'{shift.start:%H:%M}–{format_shift_clock(shift.end, end=True)} WIB',
                f'{len(plan.assignment_ids)} penugasan akan dibatalkan (riwayat tetap ada).',
                f'{sum(x.old_needed!=0 for x in plan.slots)} kebutuhan fasilitas menjadi nol.',
                f'Alasan: {plan.reason}', 'Master, pengaturan rutin, tanggal lain dan data pasien tidak diubah.']

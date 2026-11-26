@@ -137,6 +137,7 @@ def test_snapshot_read_only(monkeypatch):
     monkeypatch.setattr(a.repo,'protected_dates',lambda *x:{DAY+timedelta(days=1):('Penugasan lama',)})
     monkeypatch.setattr(a.gen,'doctor_room_eligibility',lambda c:data['eligibility'])
     monkeypatch.setattr(a.gen,'existing_assignments',lambda *x:[])
+    monkeypatch.setattr(a.gen,'stored_windows',lambda c,b,e:[])
     monkeypatch.setattr(a.repo,'staff_names',lambda c:{3:'Petugas uji'})
     p,names=a.preview(ADMIN,'next');assert calls==['read_only','auth'] and len(p)==7 and names=={3:'Petugas uji'}
     assert p[0].state=='ADA USULAN' and p[1].state=='DIPERTAHANKAN'

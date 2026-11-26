@@ -8,7 +8,7 @@ from ..repositories import scheduling_inputs_repo as inputs
 from ..repositories import scheduling_generator_repo as generator
 from ..utils.permissions import require_role
 from . import scheduling_management_service as management
-from .scheduling_rules import WIB, week_bounds, EDIT_LEAD
+from .scheduling_rules import WIB, week_bounds, EDIT_LEAD, ShiftEnd
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class CalendarShift:
     index: int | None
     name: str
     start: time
-    end: time
+    end: ShiftEnd
     status: str
     period_status: str | None
     assignments: tuple
@@ -55,6 +55,7 @@ class CalendarWeek:
     end: date
     shifts: tuple[CalendarShift,...]
     protected: frozenset[date]
+    holidays: tuple = ()
 
     @property
     def days(self):return tuple(self.begin+timedelta(days=i) for i in range(7))
@@ -62,7 +63,7 @@ class CalendarWeek:
     def on(self, day):return tuple(s for s in self.shifts if s.day==day)
 
 
-def build_calendar(now, begin, end, daily, assignments, protected):
+def build_calendar(now, begin, end, daily, assignments, protected, holidays=()):
     grouped=defaultdict(list)
     for a in assignments:grouped[(a['work_date'],a['shift_id'])].append(a)
     shifts=[]
@@ -72,7 +73,7 @@ def build_calendar(now, begin, end, daily, assignments, protected):
     for key, rows in grouped.items():
         a=rows[0]
         shifts.append(CalendarShift(*key,None,None,a['name'],a['start_time'],a['end_time'],'LEGACY',None,tuple(rows)))
-    return CalendarWeek(now.astimezone(WIB),begin,end,tuple(sorted(shifts,key=lambda s:(s.day,s.start,s.shift_id))),frozenset(protected))
+    return CalendarWeek(now.astimezone(WIB),begin,end,tuple(sorted(shifts,key=lambda s:(s.day,s.start,s.shift_id))),frozenset(protected),tuple(holidays))
 
 
 def read_week(session, day=None):
@@ -83,4 +84,6 @@ def read_week(session, day=None):
         now=generator.database_now(conn).astimezone(WIB)
         begin,end=week_bounds(now.date() if day is None else day)
         daily,assignments=repo.read(conn,begin,end)
-        return build_calendar(now,begin,end,daily,assignments,allocation.protected_dates(conn,begin,end))
+        protected=allocation.protected_dates(conn,begin,end)
+        holidays=tuple((d,'Hari libur resmi') for d,reasons in protected.items() if 'Hari libur resmi' in reasons)
+        return build_calendar(now,begin,end,daily,assignments,protected,holidays)

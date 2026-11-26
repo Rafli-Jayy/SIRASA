@@ -8,6 +8,8 @@ from .admin_controller import ERRORS, error_message
 from ..services import scheduling_management_service as management
 from ..services import scheduling_generator_service as generator
 from ..services import scheduling_publication_service as publication
+from ..services.routine_schedule_service import available_masters
+from ..services.scheduling_rules import format_shift_clock
 
 BACK=('back','Kembali')
 BREAD='Admin / Jadwal & Penugasan'
@@ -23,12 +25,11 @@ def _time(value):
 
 
 def _normal_shifts(data):
-    return [(s['id'],_shift_label(s)) for s in data['shifts'] if s['is_active']
-            and time(7)<=s['start_time']<s['end_time']<=time(21,30)]
+    return [(s['id'],_shift_label(s)) for s in available_masters(data['shifts'])]
 
 
 def _shift_label(s):
-    return f"{s['name']} · {s['start_time']:%H:%M}–{s['end_time']:%H:%M}"
+    return f"{s['name']} · {s['start_time']:%H:%M}–{format_shift_clock(s['end_time'], end=True)}"
 
 
 def _pattern_label(row,data):

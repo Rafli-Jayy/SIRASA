@@ -1,4 +1,5 @@
 """Goal-oriented scheduling navigation. New automatic paths are preview-only."""
+from ..services.scheduling_rules import format_shift_clock
 from datetime import date, timedelta
 from .admin_workspace import Page, Field
 from ..services import routine_allocation_service as auto
@@ -13,7 +14,7 @@ BREAD='Admin / Jadwal & Penugasan / Buat Jadwal Pelayanan'
 def detail_lines(day, names):
     rows=list(day.notes)
     for s in day.shifts:
-        rows.append(f'{s.shift.name} · {s.shift.start:%H:%M}–{s.shift.end:%H:%M} WIB')
+        rows.append(f'{s.shift.name} · {s.shift.start:%H:%M}–{format_shift_clock(s.shift.end, end=True)} WIB')
         if s.reason: rows.append(s.reason)
         for f in s.facilities:
             if f.user_id is not None:

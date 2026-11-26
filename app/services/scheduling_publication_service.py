@@ -12,7 +12,7 @@ from ..repositories import scheduling_publication_repo as repo
 from ..repositories import scheduling_generator_repo as generator_repo
 from ..utils.permissions import require_role
 from .scheduling_generator_service import (SchedulePreview, build_schedule_preview,
-                                           _duty_from_row, _doctor_mapping, preview_week)
+                                           read_neighbor_context, _doctor_mapping, preview_week)
 from .scheduling_inputs_service import _load_week_snapshot
 from .scheduling_rules import validate_normal_change, week_bounds
 
@@ -65,10 +65,10 @@ def _publish_on_connection(conn, session, expected):
     # Must be first DB operation on this new connection.
     repo.lock_publication(conn)
     inputs = _load_week_snapshot(conn, session, expected.begin)
-    existing = tuple(_duty_from_row(r) for r in generator_repo.existing_assignments(conn, inputs.begin, inputs.end))
+    existing, windows = read_neighbor_context(conn, inputs.begin, inputs.end)
     mapping = _doctor_mapping(conn, inputs)
     actual = build_schedule_preview(inputs, now=generator_repo.database_now(conn), existing=existing,
-                                    doctor_room_eligibility=mapping)
+                                    stored_windows=windows, doctor_room_eligibility=mapping)
     if actual != expected:
         raise PublicationError('Data/waktu penjadwalan berubah. Buat dan konfirmasi preview baru.')
     return _write_validated_preview(conn, session, actual, mapping)

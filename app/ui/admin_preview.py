@@ -1,6 +1,7 @@
 """Preview UI Admin tanpa koneksi database. Semua perubahan hanya dalam memori."""
 from datetime import date, datetime, time, timezone, timedelta
 from ..services.admin_monitor_service import summarize_attendance
+from ..services.scheduling_rules import parse_shift_clock
 from ..services.loket_service import project_waiting
 from ..session import UserSession
 from ..utils.sherpa_assets import SAMPLE_RATE
@@ -168,7 +169,7 @@ class PreviewService:
             user=self.get('users',r['user_id']);shift=self.get('shifts',r['shift_id']);duty=r['duty_type']
             location=self.get({'LOKET':'counters','POLI':'clinics','DOKTER':'rooms'}[duty],r['location_id'])
             clinic=location if duty=='POLI' else next((c for c in self.rows['clinics'] if c['name']==location.get('clinic')),None) if duty=='DOKTER' else None
-            row=dict(r,staff=user['full_name'],role=user['role'],account_active=user['is_active'],shift_active=shift['is_active'],location_active=location['is_active'] and (clinic is None or clinic['is_active']),location=location['name'],start_time=time.fromisoformat(str(shift['start_time'])),end_time=time.fromisoformat(str(shift['end_time'])),counter_id=location['id'] if duty=='LOKET' else None,clinic_id=location['id'] if duty=='POLI' else None,room_id=location['id'] if duty=='DOKTER' else None,station_id=None,target_clinic=clinic['id'] if clinic else None,clinic_name=clinic['name'] if clinic else None)
+            row=dict(r,staff=user['full_name'],role=user['role'],account_active=user['is_active'],shift_active=shift['is_active'],location_active=location['is_active'] and (clinic is None or clinic['is_active']),location=location['name'],start_time=parse_shift_clock(str(shift['start_time'])),end_time=parse_shift_clock(str(shift['end_time']), end=True),counter_id=location['id'] if duty=='LOKET' else None,clinic_id=location['id'] if duty=='POLI' else None,room_id=location['id'] if duty=='DOKTER' else None,station_id=None,target_clinic=clinic['id'] if clinic else None,clinic_name=clinic['name'] if clinic else None)
             if kind=='weekly':row.update(valid_from=_date(r['valid_from'],'Mulai'),valid_until=_date(r['valid_until'],'Akhir') if r['valid_until'] else None)
             else:row.update(work_date=_date(r['work_date'],'Tanggal'),weekly_schedule_id=r.get('weekly_schedule_id'))
             result.append(row)

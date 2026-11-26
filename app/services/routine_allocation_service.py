@@ -15,7 +15,7 @@ from ..utils.permissions import require_role
 from . import scheduling_management_service as management
 from .routine_schedule_service import RoutineShift, build_routine
 from .scheduling_rules import (WIB, ShiftWindow, validate_normal_shift,
-    validate_shift_gap, validate_normal_change, week_bounds)
+    validate_shift_gap, validate_normal_change, week_bounds, shift_clock_key)
 
 
 class AllocationError(ValueError):
@@ -65,8 +65,10 @@ class _ShiftAllocator:
         self.shift, self.day = shift, day
         self.room_clinics, self.eligibility = room_clinics, eligibility
         self.used, self.load = used, load
-        self.duration = int(ShiftWindow(day, shift.start, shift.end).duration.total_seconds())
-        start,end = datetime.combine(day,shift.start),datetime.combine(day,shift.end)
+        window = ShiftWindow(day, shift.start, shift.end)
+        self.duration = int(window.duration.total_seconds())
+        # Repository returns local WIB timestamps without timezone.
+        start,end = window.starts_at.replace(tzinfo=None),window.ends_at.replace(tzinfo=None)
         unavailable = {r['staff_user_id'] for r in periods if r['starts_at'] < end and r['ends_at'] > start}
         self.pools = {role:{r['id'] for r in staff if r['role']==role} - unavailable
                       for role in ('LOKET','POLI','DOKTER')}
@@ -142,7 +144,8 @@ class _ShiftAllocator:
 
 
 def build_preview(days, *, now, versions, masters, locations, room_clinics, staff,
-                  periods, eligibility, protected, existing, legacy_days=(), special_shift=None):
+                  periods, eligibility, protected, existing, legacy_days=(), special_shift=None,
+                  stored_windows=()):
     if now.utcoffset() is None: raise AllocationError('Waktu acuan wajib memiliki timezone.')
     now=now.astimezone(WIB)
     masters=tuple(masters); locations=tuple(locations); staff=tuple(staff); periods=tuple(periods)
@@ -150,6 +153,12 @@ def build_preview(days, *, now, versions, masters, locations, room_clinics, staf
     if special_shift is not None and len(days)!=1: raise AllocationError('Jadwal khusus hanya satu tanggal.')
     loads=defaultdict(lambda:defaultdict(int))
     protected=dict(protected)
+    existing = tuple(existing)
+    stored_windows = tuple(stored_windows)
+    occupied = {(e.shift_id, e.window) for e in existing}
+    for shift_id, window in stored_windows:
+        occupied.add((shift_id, window))
+        protected.setdefault(window.work_date, ('Shift harian sudah tercatat',))
     for e in existing:
         protected.setdefault(e.window.work_date,('Penugasan aktif sudah tersedia',))
         loads[week_bounds(e.window.work_date)[0]][e.user_id]+=int(e.window.duration.total_seconds())
@@ -157,7 +166,8 @@ def build_preview(days, *, now, versions, masters, locations, room_clinics, staf
     for day in sorted(set(days)):
         notes=['Pola kebutuhan lama ada pada tanggal ini; perlu rekonsiliasi sebelum publikasi baru.'] if day in legacy_days else []
         if day in protected:
-            result.append(DayProposal(day,'DIPERTAHANKAN',notes=tuple(protected[day])+tuple(notes)));continue
+            state='LIBUR' if 'Hari libur resmi' in protected[day] else 'DIPERTAHANKAN'
+            result.append(DayProposal(day,state,notes=tuple(protected[day])+tuple(notes)));continue
         if day<now.date():
             result.append(DayProposal(day,'LEWAT',notes=tuple(notes)));continue
         if special_shift is not None:
@@ -173,8 +183,17 @@ def build_preview(days, *, now, versions, masters, locations, room_clinics, staf
             result.append(DayProposal(day,'TIDAK ADA SHIFT RUTIN',notes=tuple(notes)));continue
         try:
             valid=build_routine({day.isoweekday():[r.shift_id for r in selected]},masters)
-            if tuple(valid)!=tuple(sorted(selected,key=lambda r:(r.start,r.end,r.shift_id))):
+            if tuple(valid)!=tuple(sorted(selected,key=lambda r:(r.start,shift_clock_key(r.end, end=True),r.shift_id))):
                 raise AllocationError('Master shift berbeda dari snapshot konfigurasi rutin.')
+        except ValueError as exc:
+            result.append(DayProposal(day,'PERLU DIPERIKSA',notes=tuple(notes)+(str(exc),)));continue
+        # All actual windows supplied by the caller (including neighboring dates)
+        # and earlier accepted proposals participate in operational gap checks.
+        windows = [ShiftWindow(day, r.start, r.end) for r in valid]
+        try:
+            for window in windows:
+                for _, other in sorted(occupied, key=lambda item: (item[1].starts_at, item[1].ends_at, item[0])):
+                    validate_shift_gap(window, other)
         except ValueError as exc:
             result.append(DayProposal(day,'PERLU DIPERIKSA',notes=tuple(notes)+(str(exc),)));continue
         shifts=[]; used=set()
@@ -188,6 +207,10 @@ def build_preview(days, *, now, versions, masters, locations, room_clinics, staf
             if isinstance(s,_ShiftAllocator): s.expand()
         shifts=[s.result() if isinstance(s,_ShiftAllocator) else s for s in shifts]
         state='ADA USULAN' if any(f.user_id is not None for s in shifts for f in s.facilities) else 'BELUM ADA USULAN'
+        for proposal in shifts:
+            if any(f.user_id is not None for f in proposal.facilities):
+                r = proposal.shift
+                occupied.add((r.shift_id, ShiftWindow(day,r.start,r.end)))
         result.append(DayProposal(day,state,tuple(shifts),tuple(notes)))
     return tuple(result)
 
@@ -205,11 +228,13 @@ def preview(session, mode, day=None, shift_id=None):
         versions=tuple((v['effective_from'],tuple(RoutineShift(r['weekday'],r['shift_id'],r['name'],r['start_time'],r['end_time']) for r in policies.selections(conn,v['id']))) for v in policies.versions(conn) if v['effective_from']<=days[-1]) if mode!='special' else ()
         legacy=inputs.weekly_demands(conn,begin,end)
         legacy_days={d for d in days if any(r['weekday']==d.isoweekday() and r['valid_from']<=d and (r['valid_until'] is None or d<=r['valid_until']) for r in legacy)}
+        from .scheduling_generator_service import read_neighbor_context
+        existing, windows = read_neighbor_context(conn,begin,end)
         plans=build_preview(days,now=now,versions=versions,masters=inputs.shifts(conn),locations=inputs.locations(conn),
             room_clinics={r['id']:r['clinic_id'] for r in repo.rooms(conn)},staff=inputs.active_staff(conn),
-            periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=1),time.min)),
+            periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=2),time.min)),
             eligibility=gen.doctor_room_eligibility(conn),protected=repo.protected_dates(conn,begin,end),
-            existing=tuple(map(_existing,gen.existing_assignments(conn,begin,end))),
+            existing=existing,stored_windows=windows,
             legacy_days=legacy_days,special_shift=shift_id)
         return plans,repo.staff_names(conn)
 

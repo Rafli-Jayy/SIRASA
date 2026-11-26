@@ -39,3 +39,20 @@ def test_panggilan_aktif_lama_bisa_hadir(monkeypatch):
 def test_pendaftaran_aktif_tidak_panggil_nomor_lain():
     page = ui.queue_page(info(current=current('DILAYANI'), waiting_reguler=3))
     assert choices(page) == ['register','cancel','back']
+
+
+
+def test_capacity_ticket_destination_before_confirm(monkeypatch):
+    state=service(monkeypatch)
+    v=View(['REGULER',3,'yes','back'])
+    v.run('tickets',ACTIVE)
+    assert state['issued']==1
+    assert v.pages[1].title=='Pilih Poli Tujuan'
+
+
+def test_capacity_registration_is_locked(monkeypatch):
+    state=service(monkeypatch)
+    v=View(['next','start','yes','back','back'], [(['123456','Pasien Demo'],None)])
+    v.run('calls',ACTIVE)
+    assert state['completed']==1
+    assert 'clinics' not in v.form_pages[0][3]

@@ -79,6 +79,12 @@ class AdminController:
                 try:
                     if action=='monitor': await admin_monitor.MonitoringController(self).choose()
                     elif action=='attendance': await admin_monitor.MonitoringController(self).live('attendance')
+                    elif action=='operational':
+                        from .admin_operational import show
+                        await show(self)
+                    elif action=='hsc':
+                        from .admin_hsc import show
+                        await show(self)
                     elif action=='history': await admin_monitor.MonitoringController(self).histories()
                     elif action=='voice':
                         from .admin_voice import VoiceController

@@ -12,7 +12,7 @@ from prompt_toolkit.widgets import Frame, TextArea, Button
 from prompt_toolkit.utils import get_cwidth
 from .admin_schedule_layout import CONTENT_WIDTH
 from ..services.routine_schedule_service import DAYS, build_routine, available_masters
-from ..services.scheduling_rules import ShiftWindow, validate_normal_shift, SchedulingRuleError
+from ..services.scheduling_rules import ShiftWindow, validate_normal_shift, SchedulingRuleError, format_shift_clock
 
 
 @dataclass
@@ -103,8 +103,7 @@ def fit(value, width):
 
 
 def hours(master):
-    return (f"{master['start_time']:%H:%M}–{master['end_time']:%H:%M}"
-            + (' (+1)' if master['end_time'] < master['start_time'] else ''))
+    return f"{master['start_time']:%H:%M}–{format_shift_clock(master['end_time'], end=True)}"
 
 
 def cell_width(width):
@@ -125,7 +124,7 @@ def viewport(draft, width, max_rows):
 def grid_fragments(draft, width, focused=True, max_rows=8):
     label, days, rows = viewport(draft, width, max_rows)
     cell = cell_width(width)
-    # Fixed name and time origins; an overnight time never pushes day columns.
+    # Fixed name and time origins; end-of-day text never pushes day columns.
     split = label >= 29
     name_width = label-17 if split else label
     header = fit('Shift', name_width) + (fit('Jam', 17) if split else '')

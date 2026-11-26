@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from datetime import date
 from . import scheduling_management_service as management
-from .scheduling_rules import ShiftWindow, validate_normal_shift
+from .scheduling_rules import ShiftWindow, validate_normal_shift, format_shift_clock
 from ..repositories import master_shift_repo as repo
 from ..utils.permissions import require_role
 
@@ -60,8 +60,8 @@ def change(session, expected, name, start, end, *, deactivate=False, confirmed=F
         if (name, start, end, active) == (fresh['name'], fresh['start_time'], fresh['end_time'], fresh['is_active']):
             return False
         repo.update(conn, fresh['id'], name, start, end, active)
-        reason = (f"Master: {fresh['name']} {fresh['start_time']:%H:%M}–{fresh['end_time']:%H:%M} "
-                  f"-> {name} {start:%H:%M}–{end:%H:%M}; aktif={active}")
+        reason = (f"Master: {fresh['name']} {fresh['start_time']:%H:%M}–{format_shift_clock(fresh['end_time'],end=True)} "
+                  f"-> {name} {start:%H:%M}–{format_shift_clock(end,end=True)}; aktif={active}")
         management.repo.audit(conn, session.user_id, 'UPDATE', 'shifts', fresh['id'], reason)
         management.pub.notify_admin(conn)
     return True

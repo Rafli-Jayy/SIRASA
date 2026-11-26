@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Iterable, Mapping
 
 from .scheduling_rules import (
-    WIB, ShiftWindow, SchedulingRuleError, normal_change_deadline,
+    WIB, ShiftWindow, ShiftEnd, shift_clock_key, SchedulingRuleError, normal_change_deadline,
     validate_normal_shift, validate_shift_gap, week_bounds,
 )
 
@@ -19,7 +19,7 @@ class RoutineShift:
     shift_id: int
     name: str
     start: time
-    end: time
+    end: ShiftEnd
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ def available_masters(masters: Iterable[dict]) -> tuple[dict, ...]:
         except SchedulingRuleError:
             continue
         result.append(dict(row))
-    return tuple(sorted(result, key=lambda r: (r['start_time'], r['end_time'], r['id'])))
+    return tuple(sorted(result, key=lambda r: (r['start_time'], shift_clock_key(r['end_time'], end=True), r['id'])))
 
 
 def build_routine(selection: Mapping[int, Iterable[int]], masters: Iterable[dict]) -> tuple[RoutineShift, ...]:
@@ -63,7 +63,7 @@ def build_routine(selection: Mapping[int, Iterable[int]], masters: Iterable[dict
             raise SchedulingRuleError(f'{DAYS[day-1]}: master tidak tersedia atau jam tidak valid.')
         if len(ids) != len(set(ids)):
             raise SchedulingRuleError(f'{DAYS[day-1]}: shift dipilih dua kali.')
-        selected = sorted((master_by_id[sid] for sid in ids), key=lambda r: (r['start_time'], r['end_time'], r['id']))
+        selected = sorted((master_by_id[sid] for sid in ids), key=lambda r: (r['start_time'], shift_clock_key(r['end_time'], end=True), r['id']))
         windows = [ShiftWindow(date(2000, 1, 3), r['start_time'], r['end_time']) for r in selected]
         for first, second in zip(windows, windows[1:]):
             try:
@@ -73,6 +73,9 @@ def build_routine(selection: Mapping[int, Iterable[int]], masters: Iterable[dict
         rows.extend(RoutineShift(day, r['id'], r['name'], r['start_time'], r['end_time']) for r in selected)
     if not rows:
         raise SchedulingRuleError('Pilih minimal satu shift rutin dalam seminggu.')
+    # Validate the repeating weekly boundary, including Sunday -> Monday.
+    from .operational_shift_window import validate_weekly_operational_gaps
+    validate_weekly_operational_gaps((r.weekday, r.start, r.end) for r in rows)
     return tuple(rows)
 
 
@@ -83,7 +86,7 @@ def preview_calendar(week_day: date, routine: Iterable[RoutineShift], *, now: da
     current = now.astimezone(WIB)
     begin, _ = week_bounds(week_day)
     result = []
-    for row in sorted(routine, key=lambda r: (r.weekday, r.start, r.end, r.shift_id)):
+    for row in sorted(routine, key=lambda r: (r.weekday, r.start, shift_clock_key(r.end, end=True), r.shift_id)):
         day = begin + timedelta(days=row.weekday-1)
         window = ShiftWindow(day, row.start, row.end)
         validate_normal_shift(window)

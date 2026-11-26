@@ -1,5 +1,5 @@
 """01F2A: perubahan penugasan dan override; transaksi milik service."""
-from .scheduling_inputs_repo import _rows
+from .scheduling_inputs_repo import _rows, _shift_rows
 import json
 
 
@@ -12,19 +12,19 @@ def lock_changes(conn):
         cur.execute('''LOCK TABLE sirasa.users, sirasa.shifts, sirasa.counters,
             sirasa.clinics, sirasa.rooms, sirasa.operational_weekly_demands,
             sirasa.doctor_clinic_eligibility, sirasa.attendances,
-            sirasa.clinic_sessions IN SHARE MODE''')
+            sirasa.clinic_sessions, sirasa.daily_shifts IN SHARE MODE''')
         cur.execute('''LOCK TABLE sirasa.operational_day_overrides,
             sirasa.staff_unavailability IN SHARE ROW EXCLUSIVE MODE''')
 
 
 def duty(conn, assignment_id):
-    rows = _rows(conn, '''SELECT d.id,d.user_id,d.work_date,d.shift_id,d.duty_type,
+    rows = _shift_rows(conn, '''SELECT d.id,d.user_id,d.work_date,d.shift_id,d.duty_type,
         d.counter_id,d.clinic_id,d.room_id,d.station_id,d.status,d.change_reason,
-        s.start_time,s.end_time,
+        s.start_time,s.end_time::text AS end_time,s.is_active AS shift_active,s.daily_status,
         EXISTS(SELECT 1 FROM sirasa.attendances a WHERE a.assignment_id=d.id) AS has_attendance,
         EXISTS(SELECT 1 FROM sirasa.clinic_sessions cs WHERE cs.service_date=d.work_date
           AND cs.shift_id=d.shift_id AND cs.clinic_id=COALESCE(d.clinic_id,r.clinic_id)) AS has_session
-        FROM sirasa.duty_assignments d JOIN sirasa.shifts s ON s.id=d.shift_id
+        FROM sirasa.duty_assignments d JOIN LATERAL sirasa.effective_shift_window_004b3(d.work_date, d.shift_id) s ON TRUE
         LEFT JOIN sirasa.rooms r ON r.id=d.room_id WHERE d.id=%s''', (assignment_id,))
     return rows[0] if rows else None
 

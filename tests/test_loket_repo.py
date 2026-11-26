@@ -28,7 +28,7 @@ class FakeConnection:
 
 
 def test_list_duties_hanya_loket():
-    row = (5, 4, "L01", "Loket 1", 1, "Pagi", time(8), time(12), "LOKET",
+    row = (5, 4, "L01", "Loket 1", 1, "Pagi", time(8), "12:00:00", "LOKET",
            True, True, True, True, None, None, None)
     c = FakeConnection([row])
     result = r.list_duties(c, 42)
@@ -41,13 +41,14 @@ def test_list_duties_hanya_loket():
 
 
 def test_penerbitan_nomor_hanya_sekali():
-    c = FakeConnection([(99, date(2026,11,16), 1, "REGULER")])
-    result = r.issue_ticket(c, "REGULER", 77, 4)
+    c = FakeConnection([(99, date(2026,11,16), 1, "REGULER", "Poli Umum")])
+    c.cur.description=[type("Col", (), {"name": x}) for x in ("id","service_date","daily_number","category","clinic_name")]
+    result = r.issue_ticket(c, "REGULER", 77, 4, 3)
     assert result["daily_number"]==1
     assert len(c.cur.queries)==1
     sql,args = c.cur.queries[0]
-    assert "sirasa.issue_counter_ticket(%s,%s,%s)" in sql
-    assert args == ("REGULER",77,4)
+    assert "sirasa.issue_counter_ticket(%s,%s,%s,%s)" in sql and result["clinic_name"]=="Poli Umum"
+    assert args == (3,"REGULER",77,4,3)
 
 
 def test_checkin_parameterized():
@@ -58,13 +59,13 @@ def test_checkin_parameterized():
 
 def test_antrean_ambil_kategori_dari_parameter():
     c=FakeConnection([])
-    assert r.next_waiting(c, 1, "PRIORITAS") is None
+    assert r.next_waiting(c, 1, "PRIORITAS", date(2026,11,16)) is None
     sql,args = c.cur.queries[0]
     assert "FOR UPDATE OF qe" in sql
-    assert args == (1,"PRIORITAS")
+    assert args == (1,"PRIORITAS",date(2026,11,16))
 
 
 def test_kontrol_antrean_memakai_for_update():
     c=FakeConnection([(1,0)])
-    assert r.queue_control_for_update(c)==(1,0)
+    assert r.queue_control_for_update(c,date(2026,11,16))==(1,0)
     assert "FOR UPDATE" in c.cur.queries[0][0]

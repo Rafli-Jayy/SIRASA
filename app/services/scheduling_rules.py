@@ -7,11 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Iterable
+from typing import Iterable, Literal
+import re
 
 WIB = timezone(timedelta(hours=7), name="WIB")
-OPEN_TIME = time(7)
-CLOSE_TIME = time(21, 30)
 MIN_GAP = timedelta(minutes=30)
 EDIT_LEAD = timedelta(hours=3)
 HOLIDAY_LEAD = timedelta(hours=1)
@@ -19,6 +18,50 @@ HOLIDAY_LEAD = timedelta(hours=1)
 
 class SchedulingRuleError(ValueError):
     """Rancangan jadwal tidak memenuhi aturan yang telah disepakati."""
+
+
+
+# 24:00 is an end-of-day boundary, not a datetime.time and not 00:00.
+END_OF_DAY: Literal["24:00"] = "24:00"
+ShiftEnd = time | Literal["24:00"]
+_CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,6})?)?", re.ASCII)
+_MIDNIGHT_END = re.compile(r"24:00(?::00(?:\.0{1,6})?)?", re.ASCII)
+
+
+def parse_shift_clock(value: str, *, end: bool = False) -> ShiftEnd:
+    """Parse local clock text, including exact PostgreSQL end-of-day text.
+
+    This pure adapter does not install a database driver codec. UI callers
+    can impose HH:MM formatting separately; no timezone or rounding here.
+    """
+    if not isinstance(value, str):
+        raise SchedulingRuleError("Jam wajib berupa teks lokal.")
+    if end and _MIDNIGHT_END.fullmatch(value):
+        return END_OF_DAY
+    if not _CLOCK.fullmatch(value):
+        raise SchedulingRuleError("Jam tidak valid; 24:00 hanya untuk jam selesai.")
+    return time.fromisoformat(value)
+
+
+def shift_clock_key(value: ShiftEnd, *, end: bool = False) -> int:
+    """Exact microseconds since start of date; use instead of mixed sorting."""
+    if end and type(value) is str and value == END_OF_DAY:
+        return 86_400_000_000
+    if not isinstance(value, time) or value.tzinfo is not None:
+        raise SchedulingRuleError("Jam shift harus lokal; 24:00 hanya untuk akhir.")
+    return ((value.hour * 60 + value.minute) * 60 + value.second) * 1_000_000 + value.microsecond
+
+
+def shift_clock_sql(value: ShiftEnd, *, end: bool = False) -> str:
+    """For a future parameterized %s::time write, never SQL interpolation."""
+    shift_clock_key(value, end=end)
+    return "24:00:00" if value == END_OF_DAY else value.isoformat()
+
+
+def format_shift_clock(value: ShiftEnd, *, end: bool = False) -> str:
+    """Display minute precision without converting 24:00 to 00:00."""
+    shift_clock_key(value, end=end)
+    return END_OF_DAY if value == END_OF_DAY else value.strftime("%H:%M")
 
 
 def _wib(now: datetime) -> datetime:
@@ -34,19 +77,20 @@ def _date_only(day: date) -> None:
 
 @dataclass(frozen=True)
 class ShiftWindow:
-    """Jam shift master pada satu tanggal operasional; bukan ID shift publikasi."""
+    """Interval WIB dalam satu tanggal; 24:00 eksklusif di batas hari."""
 
     work_date: date
     start_time: time
-    end_time: time
+    end_time: ShiftEnd
 
     def __post_init__(self) -> None:
         _date_only(self.work_date)
-        if any(not isinstance(t, time) or t.tzinfo is not None
-               for t in (self.start_time, self.end_time)):
-            raise SchedulingRuleError("Jam shift harus berupa time lokal tanpa timezone.")
-        if self.start_time >= self.end_time:
+        start = shift_clock_key(self.start_time)
+        end = shift_clock_key(self.end_time, end=True)
+        if start >= end:
             raise SchedulingRuleError("Shift harus selesai setelah mulai pada tanggal yang sama.")
+        if self.end_time == END_OF_DAY and self.work_date == date.max:
+            raise SchedulingRuleError("Tanggal selesai di luar rentang kalender.")
 
     @property
     def starts_at(self) -> datetime:
@@ -54,6 +98,8 @@ class ShiftWindow:
 
     @property
     def ends_at(self) -> datetime:
+        if self.end_time == END_OF_DAY:
+            return datetime.combine(self.work_date + timedelta(days=1), time.min, WIB)
         return datetime.combine(self.work_date, self.end_time, WIB)
 
     @property
@@ -62,18 +108,13 @@ class ShiftWindow:
 
 
 def validate_normal_shift(shift: ShiftWindow) -> None:
-    """Batas generator normal; tidak mengubah/menghapus master lama."""
-    if shift.start_time < OPEN_TIME or shift.end_time > CLOSE_TIME:
-        raise SchedulingRuleError("Shift normal harus berada pada 07.00–21.30 WIB.")
+    """Rentang 00:00–24:00; batas durasi normal lama (<24 jam) dipertahankan."""
+    if not isinstance(shift, ShiftWindow) or not timedelta(0) < shift.duration < timedelta(days=1):
+        raise SchedulingRuleError("Durasi shift wajib positif dan kurang dari 24 jam.")
 
 
 def validate_shift_gap(first: ShiftWindow, second: ShiftWindow) -> None:
-    """Jeda 30 menit untuk dua shift pada tanggal yang sama.
-
-    Istirahat minimum antarhari belum diputuskan; tidak diberlakukan di sini.
-    """
-    if first.work_date != second.work_date:
-        return
+    """Jeda operasional 30 menit, termasuk batas tanggal layanan."""
     earlier, later = sorted((first, second), key=lambda s: s.starts_at)
     if later.starts_at < earlier.ends_at:
         raise SchedulingRuleError("Shift tidak boleh bertumpang tindih.")
@@ -91,8 +132,9 @@ def validate_staff_assignment(candidate: ShiftWindow,
     kelak wajib memverifikasi approval. Batas kumulatif belum ditentukan.
     """
     validate_normal_shift(candidate)
-    same_day = [shift for shift in existing if shift.work_date == candidate.work_date]
-    for shift in same_day:
+    others = tuple(existing)
+    same_day = [shift for shift in others if shift.work_date == candidate.work_date]
+    for shift in others:
         validate_shift_gap(shift, candidate)
     if same_day and extra_shift_approved is not True:
         raise SchedulingRuleError("Shift tambahan memerlukan persetujuan Admin.")
@@ -138,7 +180,7 @@ def eligible_generation_windows(now: datetime, week_day: date,
 
     Tidak menggeser jam dan tidak membuat jadwal. Validasi kebutuhan, konflik,
     publikasi lama, serta availability belum menjadi tanggung jawab filter ini.
-    Shift master di luar rentang ditolak, bukan diubah secara diam-diam.
+    Interval tidak valid ditolak, bukan diubah secara diam-diam.
     """
     current = _wib(now)
     begin, end = week_bounds(week_day)

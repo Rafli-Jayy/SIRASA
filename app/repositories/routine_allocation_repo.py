@@ -31,7 +31,9 @@ def protected_dates(conn, begin, end):
         FROM sirasa.scheduling_periods p
         CROSS JOIN LATERAL generate_series(p.week_start::timestamp,p.week_end::timestamp,interval '1 day') AS days(day)
         WHERE p.status='PUBLISHED' AND days.day::date BETWEEN %s AND %s
-        ORDER BY 1,2''', (begin,end)*5)
+        UNION SELECT service_date, 'Hari libur resmi'
+        FROM sirasa.operational_holidays WHERE service_date BETWEEN %s AND %s AND cancelled_at IS NULL
+        ORDER BY 1,2''', (begin,end)*6)
     result = {}
     for r in rows:
         result.setdefault(r['day'], []).append(r['reason'])

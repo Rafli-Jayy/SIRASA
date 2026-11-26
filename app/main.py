@@ -11,8 +11,10 @@ from .ui.console import console
 
 def main() -> None:
     """Menjalankan aplikasi dan menangani penghentian dari terminal."""
+    from .services.operational_service import OperationalExecutor
     try:
-        jalankan()
+        with OperationalExecutor():
+            jalankan()
     except (KeyboardInterrupt, EOFError):
         console.print("\n[dim]SIRASA ditutup.[/dim]")
 

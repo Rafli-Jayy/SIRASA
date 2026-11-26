@@ -1,4 +1,5 @@
 """Opt-in presentation rules for Admin scheduling. No business decisions here."""
+from ..services.scheduling_rules import format_shift_clock
 import re
 
 CONTENT_WIDTH = 84
@@ -50,6 +51,7 @@ def schedule_table_widths(spec, width, digits):
 
 def schedule_status_style(value):
     """Only explicit display statuses, never names or arbitrary text."""
+    if value == 'Hari libur':return 'class:warning'
     if value == 'Terjadwal':
         return 'class:success'
     if value in ('Belum terjadwal', 'Perlu pemeriksaan jadwal', 'Belum ada petugas'):
@@ -68,7 +70,7 @@ def week_table(report, day_status, days):
         scheduled += bool(active)
         total += len(active)
         missing += status == 'Belum terjadwal'
-        if active:
+        if active and status != 'Hari libur':
             status = 'Lewat · terjadwal' if day < report.observed_at.date() else 'Terjadwal'
         rows[day] = (i, dict(day=days[day.weekday()], date=day.strftime('%d/%m'),
                             shifts=', '.join(s.name for s in active) or '—', status=status))
@@ -87,7 +89,7 @@ def day_table(shifts):
             opened += 1
             totals = [a + b for a, b in zip(totals, counts)]
         rows[('shift', shift.shift_id)] = (i, dict(
-            shift=shift.label, hours=f'{shift.start:%H:%M}–{shift.end:%H:%M}',
+            shift=shift.label, hours=f'{shift.start:%H:%M}–{format_shift_clock(shift.end, end=True)}',
             loket=str(counts[0]), poli=str(counts[1]), dokter=str(counts[2]),
             status=shift.display_status))
     # Counts are assignments, not distinct physical facilities.

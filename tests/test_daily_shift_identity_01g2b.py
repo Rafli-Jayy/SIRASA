@@ -6,7 +6,7 @@ from app.services.daily_shift_identity import (
     DailyShift, DailyShiftIdentityError, IndexAllocation,
     plan_initial_indices, plan_appended_indices, rank_open_shifts,
 )
-from app.services.scheduling_rules import ShiftWindow, SchedulingRuleError
+from app.services.scheduling_rules import ShiftWindow, SchedulingRuleError, parse_shift_clock
 
 DAY = date(2026, 12, 7)
 NEXT = date(2026, 12, 8)
@@ -14,7 +14,7 @@ NEXT = date(2026, 12, 8)
 
 def row(i=1, start='09:30', end='14:30', *, day=DAY, index=None, status='TERBUKA', period=1, master=None):
     return DailyShift(i, period, i if master is None else master,
-                      ShiftWindow(day, time.fromisoformat(start), time.fromisoformat(end)), index, status)
+                      ShiftWindow(day, parse_shift_clock(start), parse_shift_clock(end, end=True)), index, status)
 
 
 def test_initial_sort_and_reset_per_date():
@@ -119,4 +119,7 @@ def test_invalid_identity(field,value):
 
 
 def test_invalid_master_window():
-    with pytest.raises(SchedulingRuleError): row(start='06:00')
+    assert row(start='06:00').window.start_time == time(6)
+    assert row(start='18:00',end='24:00').window.end_time == '24:00'
+    with pytest.raises(SchedulingRuleError): row(start='23:00',end='01:00')
+    with pytest.raises(SchedulingRuleError): row(start='00:00',end='24:00')

@@ -36,6 +36,8 @@ def db(monkeypatch):
     monkeypatch.setattr(f.allocation_repo,'protected_dates',lambda *x:dict(state['protected']))
     monkeypatch.setattr(f.gen,'doctor_room_eligibility',lambda c:data['eligibility'])
     monkeypatch.setattr(f.gen,'existing_assignments',lambda *x:[])
+    state['stored']=[]
+    monkeypatch.setattr(f.gen,'stored_windows',lambda c,b,e:[dict(r) for r in state['stored'] if b<=r['work_date']<=e])
     monkeypatch.setattr(f.allocation_repo,'staff_names',lambda c:{r['id']:str(r['id']) for r in data['staff']})
     monkeypatch.setattr(f.repo,'periods',lambda *x:state['metadata'])
     def insert_period(c,b,e,actor):calls.append(('period',b,e,actor));return 100+len(calls)
@@ -241,3 +243,12 @@ def test_ui_no_save_when_protected(ui004,db):
         async def menu(self,p):pages.append(p);return 'back'
     asyncio.run(ui004.ScheduleFlowController(SimpleNamespace(view=View())).show(preview(DAY)))
     assert not any(k=='save' for k,_ in pages[0].choices)
+
+
+
+def test_rev006_open_snapshot_without_staff_protects_date(db):
+    _,state,calls=db
+    state['stored']=[dict(work_date=DAY,shift_id=1,start_time=time(7),end_time=time(12))]
+    plan=preview(DAY)
+    assert not f.saveable(plan)
+    assert not any(c[0] in ('period','daily','assignment') for c in calls)

@@ -1,5 +1,7 @@
 """Approved master-shift navigation; CLI-VISUAL-002 table layout."""
-from datetime import time
+from datetime import date
+from .shift_clock import parse_form_clock
+from ..services.scheduling_rules import ShiftWindow, validate_normal_shift, format_shift_clock
 from .admin_schedule_layout import schedule_page as Page
 from .admin_workspace import Field
 from ..services import master_shift_service as master
@@ -14,7 +16,7 @@ COLUMNS = [('name','Nama shift',30,10,False), ('start','Mulai',8,5,False),
 def master_page(shifts, notice=''):
     shifts = sorted(shifts, key=lambda s: (s['start_time'], s['id']))
     rows = {s['id']: (i, dict(name=s['name'], start=f"{s['start_time']:%H:%M}",
-        end=f"{s['end_time']:%H:%M}", status='Aktif' if s['is_active'] else 'Nonaktif'))
+        end=format_shift_clock(s['end_time'],end=True), status='Aktif' if s['is_active'] else 'Nonaktif'))
         for i, s in enumerate(shifts, 1)}
     metrics = [('Pilihan shift', len(shifts), 'class:number'),
                ('Aktif', sum(s['is_active'] for s in shifts), 'class:success')]
@@ -47,7 +49,7 @@ class MasterShiftController:
             data = await self.parent.call(master.detail, shift_id)
             s = data.shift
             lines = [f"Nama: {s['name']}", f"Mulai: {s['start_time']:%H:%M}",
-                     f"Selesai: {s['end_time']:%H:%M}",
+                     f"Selesai: {format_shift_clock(s['end_time'],end=True)}",
                      'Status: '+('Aktif' if s['is_active'] else 'Nonaktif')]
             choices = []
             if data.editable and s['is_active']:
@@ -74,16 +76,17 @@ class MasterShiftController:
     async def form(self, old):
         fields = [Field('name','Nama shift',old['name'] if old else ''),
                   Field('start','Jam mulai HH:MM',f"{old['start_time']:%H:%M}" if old else '07:00'),
-                  Field('end','Jam selesai HH:MM',f"{old['end_time']:%H:%M}" if old else '12:00')]
+                  Field('end','Jam selesai HH:MM',format_shift_clock(old['end_time'],end=True) if old else '12:00')]
         v = await self.view.form('EDIT MASTER SHIFT' if old else 'TAMBAH SHIFT',fields)
         if v is None:
             return ''
-        start,end = time.fromisoformat(v['start'].strip()),time.fromisoformat(v['end'].strip())
-        lines = [v['name'], f'{start:%H:%M}–{end:%H:%M} WIB',
-                 'Saat ini jam operasional 07:00–21:30. Belum mendukung lintas malam.',
+        start,end = parse_form_clock(v['start']),parse_form_clock(v['end'],end=True)
+        validate_normal_shift(ShiftWindow(date(2000,1,1),start,end))
+        lines = [v['name'], f'{start:%H:%M}–{format_shift_clock(end,end=True)} WIB',
+                 'Rentang 00:00–24:00; shift tidak boleh melewati batas tanggal.',
                  'Tidak mengubah jadwal yang sudah tersimpan.']
         if old:
-            lines.insert(0,f"Sebelumnya: {old['name']} · {old['start_time']:%H:%M}–{old['end_time']:%H:%M}")
+            lines.insert(0,f"Sebelumnya: {old['name']} · {old['start_time']:%H:%M}–{format_shift_clock(old['end_time'],end=True)}")
         if not await self.parent.confirm('KONFIRMASI SHIFT',lines):
             return ''
         if old:

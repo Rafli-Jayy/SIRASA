@@ -38,9 +38,15 @@ def test_h3(now,valid):
 def test_earlier_new_deadline():
     assert not svc.evaluate(**data(start=time(16),now=datetime.combine(DAY,time(13,1),WIB))).valid
 
-@pytest.mark.parametrize('start,end',[(time(6),time(21)),(time(18),time(22)),(time(17,30),time(21))])
-def test_invalid_or_noop(start,end):
-    assert not svc.evaluate(**data(start=start,end=end)).valid
+@pytest.mark.parametrize('start,end',[(time(6),time(21)),(time(18),time(22)),(time(18),'24:00')])
+def test_rev006_wider_hours_valid(start,end):
+    assert svc.evaluate(**data(start=start,end=end,now=datetime.combine(DAY,time(2),WIB))).valid
+
+
+def test_noop_and_overnight():
+    assert not svc.evaluate(**data(start=time(17,30),end=time(21))).valid
+    with pytest.raises(ValueError):
+        svc.evaluate(**data(start=time(23),end=time(1)))
 
 @pytest.mark.parametrize('end,valid',[(time(17,30),True),(time(17,31),False),(time(18,1),False)])
 def test_gap(end,valid):
@@ -85,7 +91,7 @@ def test_preview_read_only(monkeypatch):
     monkeypatch.setattr(svc.management,'_authorized',lambda c,s:calls.append('authorized'))
     monkeypatch.setattr(svc.generator,'database_now',lambda c:data()['now'])
     monkeypatch.setattr(svc.calendar_repo,'read',lambda *a:([],[]))
-    monkeypatch.setattr(svc.calendar,'build_calendar',lambda *a:SimpleNamespace(on=lambda d:[shift()]))
+    monkeypatch.setattr(svc.calendar,'build_calendar',lambda *a:SimpleNamespace(shifts=(shift(),)))
     monkeypatch.setattr(svc.repo,'duties',lambda *a:[duty()])
     monkeypatch.setattr(svc.repo,'sessions',lambda *a:[])
     monkeypatch.setattr(svc.inputs,'unavailability',lambda *a:[])

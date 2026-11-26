@@ -1,4 +1,5 @@
 """Routine settings on the existing Admin workspace. No writes on render."""
+from ..services.scheduling_rules import format_shift_clock
 from datetime import date, timedelta
 from .admin_workspace import Field
 from .admin_schedule_layout import schedule_page as Page
@@ -11,11 +12,11 @@ BREAD = 'Admin / Pengaturan Jam Pelayanan / Pelayanan Rutin'
 
 
 def shift_label(row):
-    return f"{row['name']} · {row['start_time']:%H:%M}–{row['end_time']:%H:%M}"
+    return f"{row['name']} · {row['start_time']:%H:%M}–{format_shift_clock(row['end_time'], end=True)}"
 
 
 def day_lines(rows):
-    return [f'{name}: ' + (', '.join(f'{r.name} {r.start:%H:%M}–{r.end:%H:%M}' for r in rows if r.weekday == i)
+    return [f'{name}: ' + (', '.join(f'{r.name} {r.start:%H:%M}–{format_shift_clock(r.end, end=True)}' for r in rows if r.weekday == i)
                            or 'Tidak ada shift rutin') for i, name in enumerate(DAYS, 1)]
 
 

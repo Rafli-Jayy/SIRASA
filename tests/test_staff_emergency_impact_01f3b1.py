@@ -171,8 +171,10 @@ def test_repo_duties_sql_parameterized(monkeypatch):
     def rows(conn,sql,params):
         assert 'SELECT' in sql and 'UPDATE' not in sql and 'INSERT' not in sql
         assert 'a.checked_out_at IS NULL' in sql and 'd.work_date <= %s' in sql
+        assert 'sh.end_time::text AS end_time' in sql
         assert params==(DAY,DAY,START.time());return []
-    monkeypatch.setattr(repo,'_rows',rows)
+    from app.repositories import scheduling_inputs_repo as inputs_repo
+    monkeypatch.setattr(inputs_repo,'_rows',rows)
     assert repo.duties(object(),START)==[]
 
 

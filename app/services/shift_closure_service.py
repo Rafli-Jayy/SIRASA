@@ -8,6 +8,7 @@ from ..repositories import scheduling_generator_repo as gen
 from ..utils.permissions import require_role
 from . import scheduling_management_service as management
 from . import schedule_calendar_service as calendar
+from . import snapshot_reader_compat as compat
 from .scheduling_rules import WIB, ShiftWindow, validate_normal_shift, validate_normal_change
 
 FIELDS={'LOKET':'counter_id','POLI':'clinic_id','DOKTER':'room_id'}
@@ -45,7 +46,7 @@ def _slot(row):
     return role,row[field]
 
 
-def evaluate(*, now, day, daily_id, shifts, duties, weekly, overrides, masters, patient_blockers, reason):
+def evaluate(*, now, day, daily_id, shifts, duties, weekly, overrides, masters, patient_blockers, reason, snapshot_verified=False, holiday_deadline=None):
     if type(day) is not date or type(daily_id) is not int or daily_id<=0:
         raise ClosureError('Identitas tanggal dan shift tidak valid.')
     if not isinstance(reason,str) or not 3<=len(reason.strip())<=150 or not reason.isprintable():
@@ -59,11 +60,14 @@ def evaluate(*, now, day, daily_id, shifts, duties, weekly, overrides, masters, 
         raise ClosureError('Shift tidak terbuka atau metadata periode tidak valid.')
     window=ShiftWindow(day,target.start,target.end)
     validate_normal_shift(window)
-    validate_normal_change(now,old=window)
+    if holiday_deadline is None:
+        validate_normal_change(now,old=window)
+    elif holiday_deadline.utcoffset() is None or now.astimezone(WIB)>holiday_deadline:
+        raise ClosureError("Batas konfirmasi hari libur telah lewat.")
     if now.astimezone(WIB).date()>day:
         raise ClosureError('Tanggal sudah berlalu.')
     master=next((m for m in masters if m['id']==target.shift_id),None)
-    if not master or (master['start_time'],master['end_time'])!=(target.start,target.end):
+    if master is None or (not compat.matches_master(target,master) and snapshot_verified is not True):
         raise ClosureError('Jam master dan snapshot berbeda; integrasi belum terverifikasi.')
     if any(d['has_attendance'] for d in duties):
         raise ClosureError('Shift memiliki riwayat check-in. Penutupan normal ditolak.')
@@ -92,7 +96,7 @@ def evaluate(*, now, day, daily_id, shifts, duties, weekly, overrides, masters, 
         if key in indexed:
             raise ClosureError('Kebutuhan harian ganda; perlu pemeriksaan.')
         indexed[key]=row;keys.add(key)
-    if not keys:
+    if not keys and holiday_deadline is None:
         raise ClosureError('Shift tanpa kebutuhan atau penugasan aktif perlu pemeriksaan terlebih dahulu.')
     slots=[]
     for key in sorted(keys):
@@ -101,7 +105,7 @@ def evaluate(*, now, day, daily_id, shifts, duties, weekly, overrides, masters, 
     return Plan(target,tuple(duties),tuple(slots),reason.strip())
 
 
-def _prepare(conn, session, day, daily_id, reason):
+def _prepare(conn, session, day, daily_id, reason, *, holiday_deadline=None):
     management._authorized(conn,session)
     now=gen.database_now(conn).astimezone(WIB)
     daily,assign=cal_repo.read(conn,day,day)
@@ -109,10 +113,13 @@ def _prepare(conn, session, day, daily_id, reason):
     target=next((s for s in shifts if s.daily_id==daily_id),None)
     if target is None:
         raise ClosureError('Shift harian tidak ditemukan.')
+    masters=inputs.shifts(conn)
+    master=next((m for m in masters if m['id']==target.shift_id),None)
+    verified=not compat.matches_master(target,master) and compat.verified_snapshot(conn,target,master)
     return evaluate(now=now,day=day,daily_id=daily_id,shifts=shifts,
         duties=repo.duties(conn,day,target.shift_id),weekly=inputs.weekly_demands(conn,day,day),
-        overrides=inputs.day_overrides(conn,day,day),masters=inputs.shifts(conn),
-        patient_blockers=repo.patient_blockers(conn,day,target.shift_id),reason=reason)
+        overrides=inputs.day_overrides(conn,day,day),masters=masters,
+        patient_blockers=repo.patient_blockers(conn,day,target.shift_id),reason=reason,snapshot_verified=verified,holiday_deadline=holiday_deadline)
 
 
 def preview(session,day,daily_id,reason):

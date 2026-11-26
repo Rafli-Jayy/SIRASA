@@ -82,12 +82,14 @@ def service(monkeypatch, *, start=None, waiting=2):
         state['missed'] += 1
         state['current'] = None
         return 'Nomor dimundurkan.'
-    def issue(_s, _a, cat):
+    def issue(_s, _a, cat, clinic):
         state['issued'] += 1
-        return Ticket(state['issued'], date(2026,11,20), cat, 'Loket 1')
+        return Ticket(state['issued'], date(2026,11,20), cat, 'Loket 1', 'Poli Umum')
     for fn, impl in [('queue_status', read), ('call_next', call), ('recall_current', recall),
                      ('begin_registration', begin), ('complete_registration', complete),
-                     ('mark_missed', miss), ('issue_ticket', issue), ('list_clinics', lambda *_: [(3,'Poli Umum'),(4,'Poli Gigi')])]:
+                     ('mark_missed', miss), ('issue_ticket', issue),
+                     ('registration_destination', lambda *_: (3,'Poli Umum')),
+                     ('list_capacity_destinations', lambda *_: [dict(id=3,name='Poli Umum',free_slots=2,reason='Tersedia')]), ('list_clinics', lambda *_: [(3,'Poli Umum'),(4,'Poli Gigi')])]:
         monkeypatch.setattr(ui.loket, fn, impl)
     return state
 

@@ -1,21 +1,21 @@
 """01F3B1: snapshot dampak darurat. Seluruh query hanya membaca data."""
-from .scheduling_inputs_repo import _rows
+from .scheduling_inputs_repo import _rows, _shift_rows
 
 
 def duties(conn, local_now):
     # Tugas hari ini yang sudah mulai, tugas dengan riwayat hari ini,
     # serta kehadiran hari sebelumnya yang masih terbuka.
-    return _rows(conn, """
+    return _shift_rows(conn, """
         SELECT d.id, d.work_date, d.shift_id, d.duty_type, d.status,
                u.full_name, u.is_active AS staff_active,
-               sh.name AS shift_name, sh.start_time, sh.end_time,
+               sh.name AS shift_name, sh.start_time, sh.end_time::text AS end_time,
                COALESCE(c.name, r.name, cl.name, '-') AS location,
                d.counter_id, COALESCE(d.clinic_id,r.clinic_id) AS clinic_id,
                d.room_id, a.id AS attendance_id,
                a.checked_in_at, a.checked_out_at, a.availability
         FROM sirasa.duty_assignments d
         JOIN sirasa.users u ON u.id=d.user_id
-        JOIN sirasa.shifts sh ON sh.id=d.shift_id
+        JOIN LATERAL sirasa.effective_shift_window_004b3(d.work_date, d.shift_id) sh ON TRUE
         LEFT JOIN sirasa.counters c ON c.id=d.counter_id
         LEFT JOIN sirasa.rooms r ON r.id=d.room_id
         LEFT JOIN sirasa.clinics cl ON cl.id=COALESCE(d.clinic_id,r.clinic_id)

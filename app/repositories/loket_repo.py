@@ -8,34 +8,49 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 from ..realtime import publish_change
+from .scheduling_inputs_repo import _decode_shift_ends
 
 _DUTIES = """
 SELECT da.id AS assignment_id, da.counter_id,
        c.code AS counter_code, c.name AS counter_name,
-       sh.id AS shift_id, sh.name AS shift_name, sh.start_time, sh.end_time,
+       sh.id AS shift_id, sh.name AS shift_name, sh.start_time, sh.end_time::text AS end_time,
        u.role AS user_role, u.is_active AS user_active,
        c.is_active AS counter_active, sh.is_active AS shift_active,
-       (da.work_date = (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
-        AND (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::time >= sh.start_time
-        AND (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::time < sh.end_time
+       (sh.starts_at <= statement_timestamp()
+        AND statement_timestamp() < sh.ends_at
+        AND sh.daily_status IS DISTINCT FROM 'DITUTUP'
+        AND sirasa.operational_clear_rev006(da.id,statement_timestamp())
        ) AS in_shift,
-       a.id AS attendance_id, a.checked_out_at, a.availability,
+       (sh.is_active AND sh.daily_status IS DISTINCT FROM 'DITUTUP' AND sh.starts_at-interval '15 minutes'<=statement_timestamp()
+          AND statement_timestamp()<sh.starts_at AND sirasa.operational_clear_rev006(da.id,statement_timestamp())) AS preparation,
+       (a.id IS NOT NULL AND a.checked_out_at IS NULL AND a.checked_in_at<=statement_timestamp()
+          AND sh.ends_at<=statement_timestamp() AND sh.daily_status IS DISTINCT FROM 'DITUTUP' AND sirasa.operational_pending_rev006(a.id)>0
+          AND sirasa.operational_clear_rev006(da.id,statement_timestamp())) AS soft_closing,
+       (statement_timestamp()<sh.ends_at-interval '10 minutes' AND sh.starts_at<=statement_timestamp()) AS issue_window,
+       (statement_timestamp()+interval '15 minutes'<=sh.ends_at) AS rest_window,
+       EXISTS(SELECT 1 FROM sirasa.staff_readiness_history h WHERE h.attendance_id=a.id AND h.event_kind='REST') AS rest_used,
+       (SELECT h.rest_until FROM sirasa.staff_readiness_history h WHERE h.attendance_id=a.id AND h.event_kind='REST' ORDER BY h.event_no DESC LIMIT 1) AS rest_until,
+       (SELECT seconds_left FROM sirasa.operational_status_rev006(a.id)) AS checkout_seconds,
+       a.availability AS raw_availability,
+       a.id AS attendance_id, a.checked_out_at, sirasa.clinical_availability_rev006(a.id,a.availability,da.duty_type,statement_timestamp()) AS availability,
        a.checked_in_at, da.work_date, clock_timestamp() AS observed_at
  FROM sirasa.duty_assignments da
  JOIN sirasa.users u ON u.id=da.user_id
  JOIN sirasa.counters c ON c.id=da.counter_id
- JOIN sirasa.shifts sh ON sh.id=da.shift_id
+ JOIN LATERAL sirasa.effective_shift_window_004b3(da.work_date, da.shift_id) sh ON TRUE
  LEFT JOIN sirasa.attendances a ON a.assignment_id=da.id
  WHERE da.user_id=%s AND da.duty_type='LOKET'
    AND da.status='TERJADWAL'
-   AND da.work_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+   AND (da.work_date=(statement_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+        OR (sh.starts_at-interval '15 minutes'<=statement_timestamp() AND statement_timestamp()<sh.starts_at)
+        OR (a.id IS NOT NULL AND a.checked_out_at IS NULL))
 """
 
 
 def _records(cursor) -> list[dict[str, Any]]:
     """Ubah cursor.fetchall() menjadi daftar dict berdasarkan nama kolom SELECT."""
     columns = [col.name for col in cursor.description]
-    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+    return _decode_shift_ends([dict(zip(columns, row)) for row in cursor.fetchall()])
 
 
 def _one(cursor) -> dict[str, Any] | None:
@@ -54,7 +69,7 @@ def account_status(connection, user_id: int):
 def list_duties(connection, user_id: int):
     """Daftar tugas Loket petugas pada tanggal DB saat ini."""
     with connection.cursor() as cur:
-        cur.execute(_DUTIES + " ORDER BY sh.start_time,c.code", (user_id,))
+        cur.execute(_DUTIES + " ORDER BY da.work_date,sh.start_time,c.code", (user_id,))
         return _records(cur)
 
 
@@ -88,17 +103,44 @@ def insert_checkin(connection, assignment_id: int) -> int:
         return int(cur.fetchone()[0])
 
 
-def issue_ticket(connection, category: str, attendance_id: int, counter_id: int):
-    """Panggil fungsi sekali; jangan `(func()).*` yang bisa memanggil ulang."""
+def capacity_lock(connection):
     with connection.cursor() as cur:
-        cur.execute("SELECT id,service_date,daily_number,category "
-                    "FROM sirasa.issue_counter_ticket(%s,%s,%s)",
-                    (category, attendance_id, counter_id))
-        record = cur.fetchone()
+        cur.execute("SELECT sirasa.capacity_lock_rev006()")
+
+
+def capacity_choices(connection, attendance_id):
+    """Read-only quote; final check is inside the serialized SQL issuer."""
+    with connection.cursor() as cur:
+        cur.execute("""SELECT c.id,c.name,q.loket_free,q.poli_free,q.doctor_free,q.free_slots,q.reason
+          FROM sirasa.attendances a JOIN sirasa.duty_assignments d ON d.id=a.assignment_id
+          CROSS JOIN sirasa.clinics c
+          CROSS JOIN LATERAL sirasa.capacity_quote_rev006(d.work_date,d.shift_id,c.id) q
+          WHERE a.id=%s AND c.is_active ORDER BY c.name,c.id""", (attendance_id,))
+        return _records(cur)
+
+
+def issue_ticket(connection, category: str, attendance_id: int, counter_id: int, clinic_id: int):
+    """Call the issuer exactly once; destination and reservation are atomic."""
+    with connection.cursor() as cur:
+        cur.execute("SELECT t.id,t.service_date,t.daily_number,t.category, "
+                    "(SELECT name FROM sirasa.clinics WHERE id=%s) AS clinic_name "
+                    "FROM sirasa.issue_counter_ticket(%s,%s,%s,%s) t",
+                    (clinic_id, category, attendance_id, counter_id, clinic_id))
+        record = _one(cur)
         if record is None:
             raise RuntimeError("Penerbitan tiket tidak menghasilkan data.")
-        return dict(zip(("id", "service_date", "daily_number", "category"), record))
+        return record
 
+
+def reserved_destination(connection, ticket_id: int, service_date):
+    """An immutable ticket reservation pins clinic AND session; never re-select a doctor shift."""
+    with connection.cursor() as cur:
+        cur.execute("""SELECT s.clinic_id,c.name,s.id AS session_id
+          FROM sirasa.ticket_capacity_reservations r JOIN sirasa.tickets t ON t.id=r.ticket_id
+          JOIN sirasa.clinic_sessions s ON s.id=r.clinic_session_id JOIN sirasa.clinics c ON c.id=s.clinic_id
+          WHERE t.id=%s AND t.service_date=%s AND s.service_date=t.service_date AND t.final_status='AKTIF'""",
+          (ticket_id,service_date))
+        return _one(cur)
 
 def log_action(connection, user_id: int, action: str, entity: str,
                entity_id: int, reason: str) -> None:
@@ -111,20 +153,35 @@ def log_action(connection, user_id: int, action: str, entity: str,
     publish_change(connection, 'LOKET')
 
 
-def queue_summary(connection):
+def queue_summary(connection, service_date):
     """Hitung nomor MENUNGGU per kategori Reguler dan Prioritas."""
     with connection.cursor() as cur:
         cur.execute("""
           SELECT t.category, COUNT(*)::int AS total
           FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
           WHERE qe.stage='LOKET' AND qe.status='MENUNGGU'
-            AND t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+            AND t.service_date=%s
           GROUP BY t.category
-        """)
+        """, (service_date,))
         return {str(category): int(total) for category, total in cur.fetchall()}
 
 
-def monitoring_totals(connection):
+def queue_summary_shift(connection, service_date, shift_id):
+    """Hitung nomor MENUNGGU per kategori Reguler dan Prioritas."""
+    with connection.cursor() as cur:
+        cur.execute("""
+          SELECT t.category, COUNT(*)::int AS total
+          FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
+          WHERE qe.stage='LOKET' AND qe.status='MENUNGGU'
+            AND t.service_date=%s AND t.final_status='AKTIF'
+            AND EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations rr JOIN sirasa.clinic_sessions ss ON ss.id=rr.clinic_session_id
+                WHERE rr.ticket_id=t.id AND ss.service_date=t.service_date AND ss.shift_id=%s)
+          GROUP BY t.category
+        """, (service_date, shift_id))
+        return {str(category): int(total) for category, total in cur.fetchall()}
+
+
+def monitoring_totals(connection, service_date):
     """Statistik harian global untuk UI; tidak mengubah data atau antrean."""
     with connection.cursor() as cur:
         cur.execute("""
@@ -135,47 +192,57 @@ def monitoring_totals(connection):
                      AND qe.status='DITANGGUHKAN'
                  ))::int
           FROM sirasa.tickets t
-          WHERE t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
-        """)
+          WHERE t.service_date=%s
+        """, (service_date,))
         total, last, suspended = cur.fetchone()
         return {"total_issued": int(total), "last_number": int(last),
                 "suspended": int(suspended)}
 
 
-_DAILY_STREAK = """CASE WHEN EXISTS (
-    SELECT 1 FROM sirasa.call_events ce JOIN sirasa.queue_entries qe ON qe.id=ce.queue_entry_id
-    JOIN sirasa.tickets t ON t.id=qe.ticket_id
-    WHERE qe.queue_control_id=qc.id AND ce.call_type='AWAL'
-      AND t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
-) THEN qc.priority_streak ELSE 0 END"""
+_DAILY_STREAK = """COALESCE((
+    SELECT CASE WHEN categories[1]='PRIORITAS'
+                THEN CASE WHEN categories[2]='PRIORITAS' THEN 2 ELSE 1 END
+                ELSE 0 END
+    FROM (
+      SELECT array_agg(recent.category ORDER BY recent.id DESC) AS categories
+      FROM (
+        SELECT ce.id,t.category FROM sirasa.call_events ce
+        JOIN sirasa.queue_entries qe ON qe.id=ce.queue_entry_id
+        JOIN sirasa.tickets t ON t.id=qe.ticket_id
+        WHERE qe.queue_control_id=qc.id AND ce.call_type='AWAL'
+          AND t.service_date=%s
+        ORDER BY ce.id DESC LIMIT 2
+      ) recent
+    ) history
+),0)"""
 
 
-def queue_control_for_update(connection):
+def queue_control_for_update(connection, service_date):
     """Lock dulu, baru baca histori panggilan pada snapshot statement berikutnya."""
     with connection.cursor() as cur:
         cur.execute("SELECT id FROM sirasa.queue_controls WHERE queue_kind='LOKET' FOR UPDATE")
         if cur.fetchone() is None:
             return None
-        cur.execute("SELECT qc.id," + _DAILY_STREAK + " FROM sirasa.queue_controls qc WHERE qc.queue_kind='LOKET'")
+        cur.execute("SELECT qc.id," + _DAILY_STREAK + " FROM sirasa.queue_controls qc WHERE qc.queue_kind='LOKET'", (service_date,))
         return cur.fetchone()
 
 
-def current_entry(connection, counter_id: int, *, lock: bool = False, all_dates: bool = False):
+def current_entry(connection, counter_id: int, service_date, *, lock: bool = False, all_dates: bool = False):
     """Cari nomor DIPANGGIL/DILAYANI yang sedang dipegang meja Loket ini."""
     with connection.cursor() as cur:
         cur.execute("""
           SELECT qe.id AS queue_id,qe.ticket_id,t.daily_number,t.category,
                  qe.call_cycles,qe.status,qe.queue_order,t.service_date,
-                 t.service_date<>(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date AS outside_today
+                 t.service_date<>%s AS outside_today
           FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
           WHERE qe.stage='LOKET' AND qe.claimed_counter_id=%s
             AND qe.status IN ('DIPANGGIL','DILAYANI')
-        """ + ("" if all_dates else " AND t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date") +
-          " ORDER BY qe.id LIMIT 1" + (" FOR UPDATE OF qe" if lock else ""), (counter_id,))
+        """ + ("" if all_dates else " AND t.service_date=%s") +
+          " ORDER BY qe.id LIMIT 1" + (" FOR UPDATE OF qe" if lock else ""), (service_date, counter_id) if all_dates else (service_date, counter_id, service_date))
         return _one(cur)
 
 
-def next_waiting(connection, queue_control_id: int, category: str):
+def next_waiting(connection, queue_control_id: int, category: str, service_date):
     """Ambil nomor pertama menurut queue_order dalam kategori terpilih."""
     with connection.cursor() as cur:
         cur.execute("""
@@ -184,9 +251,26 @@ def next_waiting(connection, queue_control_id: int, category: str):
           FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
           WHERE qe.queue_control_id=%s AND qe.stage='LOKET'
             AND qe.status='MENUNGGU' AND t.category=%s
-            AND t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+            AND t.service_date=%s
           ORDER BY qe.queue_order,qe.id LIMIT 1 FOR UPDATE OF qe
-        """, (queue_control_id, category))
+        """, (queue_control_id, category, service_date))
+        return _one(cur)
+
+
+def next_waiting_shift(connection, queue_control_id: int, category: str, service_date, shift_id):
+    """Ambil nomor pertama menurut queue_order dalam kategori terpilih."""
+    with connection.cursor() as cur:
+        cur.execute("""
+          SELECT qe.id AS queue_id,qe.ticket_id,t.daily_number,t.category,
+                 qe.call_cycles,qe.queue_order
+          FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
+          WHERE qe.queue_control_id=%s AND qe.stage='LOKET'
+            AND qe.status='MENUNGGU' AND t.category=%s
+            AND t.service_date=%s AND t.final_status='AKTIF'
+            AND EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations rr JOIN sirasa.clinic_sessions ss ON ss.id=rr.clinic_session_id
+                WHERE rr.ticket_id=t.id AND ss.service_date=t.service_date AND ss.shift_id=%s)
+          ORDER BY qe.queue_order,qe.id LIMIT 1 FOR UPDATE OF qe
+        """, (queue_control_id, category, service_date, shift_id))
         return _one(cur)
 
 
@@ -232,7 +316,7 @@ def add_recall(connection, row: dict, attendance_id: int, counter_id: int,
         return int(cur.fetchone()[0])
 
 
-def waiting_positions(connection, queue_control_id: int, category: str,
+def waiting_positions(connection, queue_control_id: int, category: str, service_date,
                       *, excluded_queue_id: int | None = None) -> list[Decimal]:
     """Ambil posisi nomor sejenis untuk menghitung geser lima nomor."""
     with connection.cursor() as cur:
@@ -240,9 +324,9 @@ def waiting_positions(connection, queue_control_id: int, category: str,
           SELECT qe.queue_order FROM sirasa.queue_entries qe
           JOIN sirasa.tickets t ON t.id=qe.ticket_id
           WHERE qe.queue_control_id=%s AND qe.status='MENUNGGU'
-            AND t.category=%s AND (%s::bigint IS NULL OR qe.id<>%s::bigint)
+            AND t.category=%s AND t.service_date=%s AND (%s::bigint IS NULL OR qe.id<>%s::bigint)
           ORDER BY qe.queue_order,qe.id
-        """, (queue_control_id, category, excluded_queue_id, excluded_queue_id))
+        """, (queue_control_id, category, service_date, excluded_queue_id, excluded_queue_id))
         return [Decimal(str(r[0])) for r in cur.fetchall()]
 
 
@@ -268,7 +352,7 @@ def mark_no_show_ticket(connection, ticket_id: int):
                     "closed_at=now() WHERE id=%s AND final_status='AKTIF'", (ticket_id,))
 
 
-def list_suspended(connection, queue_control_id: int):
+def list_suspended(connection, queue_control_id: int, service_date):
     """Daftar nomor Loket tertunda yang masih dapat diaktifkan."""
     with connection.cursor() as cur:
         cur.execute("""
@@ -276,13 +360,29 @@ def list_suspended(connection, queue_control_id: int):
           FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
           WHERE qe.queue_control_id=%s AND qe.status='DITANGGUHKAN'
             AND t.final_status='AKTIF'
-            AND t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+            AND t.service_date=%s
           ORDER BY qe.id
-        """, (queue_control_id,))
+        """, (queue_control_id, service_date))
         return _records(cur)
 
 
-def suspended_for_update(connection, queue_control_id: int, queue_id: int):
+def list_suspended_shift(connection, queue_control_id: int, service_date, shift_id):
+    """Daftar nomor Loket tertunda yang masih dapat diaktifkan."""
+    with connection.cursor() as cur:
+        cur.execute("""
+          SELECT qe.id AS queue_id,t.daily_number,t.category,qe.call_cycles
+          FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
+          WHERE qe.queue_control_id=%s AND qe.status='DITANGGUHKAN'
+            AND t.final_status='AKTIF'
+            AND t.service_date=%s AND t.final_status='AKTIF'
+            AND EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations rr JOIN sirasa.clinic_sessions ss ON ss.id=rr.clinic_session_id
+                WHERE rr.ticket_id=t.id AND ss.service_date=t.service_date AND ss.shift_id=%s)
+          ORDER BY qe.id
+        """, (queue_control_id, service_date, shift_id))
+        return _records(cur)
+
+
+def suspended_for_update(connection, queue_control_id: int, queue_id: int, service_date):
     """Kunci satu nomor tertunda sebelum diaktifkan kembali."""
     with connection.cursor() as cur:
         cur.execute("""
@@ -291,9 +391,9 @@ def suspended_for_update(connection, queue_control_id: int, queue_id: int):
           FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
           WHERE qe.queue_control_id=%s AND qe.id=%s AND qe.status='DITANGGUHKAN'
             AND t.final_status='AKTIF'
-            AND t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+            AND t.service_date=%s
           FOR UPDATE OF qe
-        """, (queue_control_id, queue_id))
+        """, (queue_control_id, queue_id, service_date))
         return _one(cur)
 
 
@@ -329,21 +429,22 @@ def clinic_choices(connection):
         return [(int(i), name) for i, name in cur.fetchall()]
 
 
-def current_doctor_shift(connection, clinic_id: int):
+def current_doctor_shift(connection, clinic_id: int, service_date):
     """Cari shift Dokter yang dijadwalkan untuk Poli dan waktu saat ini."""
     with connection.cursor() as cur:
         cur.execute("""
           SELECT sh.id,sh.name
           FROM sirasa.duty_assignments da
           JOIN sirasa.rooms r ON r.id=da.room_id
-          JOIN sirasa.shifts sh ON sh.id=da.shift_id
+          JOIN LATERAL sirasa.effective_shift_window_004b3(da.work_date, da.shift_id) sh ON TRUE
           WHERE da.duty_type='DOKTER' AND da.status='TERJADWAL'
-            AND da.work_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+            AND da.work_date=%s
             AND r.clinic_id=%s AND r.is_active AND sh.is_active
-            AND sh.start_time <= (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::time
-            AND (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::time < sh.end_time
-          ORDER BY sh.start_time,sh.id LIMIT 1
-        """, (clinic_id,))
+            AND sh.starts_at <= statement_timestamp()
+            AND statement_timestamp() < sh.ends_at
+            AND sh.daily_status IS DISTINCT FROM 'DITUTUP'
+          ORDER BY sh.starts_at,sh.id LIMIT 1
+        """, (service_date, clinic_id))
         return cur.fetchone()
 
 
@@ -363,23 +464,23 @@ def upsert_patient(connection, simulated_nik: str, name: str) -> int:
         return int(found[0])
 
 
-def get_or_create_clinic_session(connection, clinic_id: int, shift_id: int) -> int:
-    """Buat atau temukan sesi Poli aktif untuk tanggal/shift hari ini."""
+def get_or_create_clinic_session(connection, clinic_id: int, shift_id: int, service_date) -> int:
+    """Buat atau temukan sesi Poli aktif untuk tanggal pelayanan/shift terpilih."""
     with connection.cursor() as cur:
         cur.execute("""
           INSERT INTO sirasa.clinic_sessions
             (clinic_id,service_date,shift_id,estimated_exam_minutes,buffer_minutes)
-          SELECT c.id,(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date,
+          SELECT c.id,%s,
                  %s,c.estimated_exam_minutes,c.buffer_minutes
           FROM sirasa.clinics c WHERE c.id=%s AND c.is_active
           ON CONFLICT (clinic_id,service_date,shift_id) DO NOTHING
-        """, (shift_id,clinic_id))
+        """, (service_date,shift_id,clinic_id))
         cur.execute("""
           SELECT id FROM sirasa.clinic_sessions
           WHERE clinic_id=%s AND shift_id=%s
-            AND service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+            AND service_date=%s
           FOR UPDATE
-        """, (clinic_id,shift_id))
+        """, (clinic_id,shift_id,service_date))
         row = cur.fetchone()
         if row is None:
             raise ValueError("Poli tidak aktif atau sesi pelayanan tidak tersedia.")
@@ -421,10 +522,10 @@ def readonly_snapshot(connection):
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
 
-def waiting_preview(connection, limit=3):
+def waiting_preview(connection, service_date, limit=3):
     """Baca jatah dan maksimal limit kandidat per kategori, tanpa FOR UPDATE."""
     with connection.cursor() as cur:
-        cur.execute("SELECT qc.id," + _DAILY_STREAK + " FROM sirasa.queue_controls qc WHERE qc.queue_kind='LOKET'")
+        cur.execute("SELECT qc.id," + _DAILY_STREAK + " FROM sirasa.queue_controls qc WHERE qc.queue_kind='LOKET'", (service_date,))
         control = cur.fetchone()
         if control is None:
             return None, []
@@ -435,9 +536,32 @@ def waiting_preview(connection, limit=3):
                 FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
                 WHERE qe.queue_control_id=%s AND qe.stage='LOKET'
                   AND qe.status='MENUNGGU' AND t.category=%s
-                  AND t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+                  AND t.service_date=%s
                 ORDER BY qe.queue_order,qe.id LIMIT %s
-            """, (control[0], category, limit))
+            """, (control[0], category, service_date, limit))
+            rows.extend(_records(cur))
+        return int(control[1]), rows
+
+
+def waiting_preview_shift(connection, service_date, shift_id, limit=3):
+    """Baca jatah dan maksimal limit kandidat per kategori, tanpa FOR UPDATE."""
+    with connection.cursor() as cur:
+        cur.execute("SELECT qc.id," + _DAILY_STREAK + " FROM sirasa.queue_controls qc WHERE qc.queue_kind='LOKET'", (service_date,))
+        control = cur.fetchone()
+        if control is None:
+            return None, []
+        rows = []
+        for category in ('REGULER', 'PRIORITAS'):
+            cur.execute("""
+                SELECT qe.id AS queue_id,t.daily_number,t.category,qe.call_cycles
+                FROM sirasa.queue_entries qe JOIN sirasa.tickets t ON t.id=qe.ticket_id
+                WHERE qe.queue_control_id=%s AND qe.stage='LOKET'
+                  AND qe.status='MENUNGGU' AND t.category=%s
+                  AND t.service_date=%s AND t.final_status='AKTIF'
+            AND EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations rr JOIN sirasa.clinic_sessions ss ON ss.id=rr.clinic_session_id
+                WHERE rr.ticket_id=t.id AND ss.service_date=t.service_date AND ss.shift_id=%s)
+                ORDER BY qe.queue_order,qe.id LIMIT %s
+            """, (control[0], category, service_date, shift_id, limit))
             rows.extend(_records(cur))
         return int(control[1]), rows
 
@@ -453,3 +577,12 @@ def attendance_totals(connection, attendance_id):
         """, (attendance_id,))
         success, active, failed = cur.fetchone()
         return dict(success=int(success), active=int(active), failed=int(failed))
+
+
+def ticket_matches_shift(connection, queue_id, shift_id):
+    with connection.cursor() as cur:
+        cur.execute("""SELECT EXISTS(SELECT 1 FROM sirasa.queue_entries q
+          JOIN sirasa.ticket_capacity_reservations rr ON rr.ticket_id=q.ticket_id
+          JOIN sirasa.clinic_sessions ss ON ss.id=rr.clinic_session_id
+          WHERE q.id=%s AND ss.shift_id=%s)""",(queue_id,shift_id))
+        return bool(cur.fetchone()[0])

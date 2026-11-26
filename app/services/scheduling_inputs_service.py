@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Iterable
 
 from ..repositories import scheduling_inputs_repo as repo
+from ..repositories import holiday_repo
 from ..utils.permissions import AccessDenied, require_role
 from .scheduling_rules import ShiftWindow, SchedulingRuleError, validate_normal_shift, week_bounds
 
@@ -48,6 +49,7 @@ class WeekInputs:
     weekly_count: int
     override_count: int
     unavailability_count: int
+    holidays: tuple[date,...] = ()
 
 
 _LOCATION_FIELDS = {'LOKET': 'counter_id', 'POLI': 'clinic_id', 'DOKTER': 'room_id'}
@@ -85,8 +87,8 @@ def _unique_map(rows, key):
 
 def _role_available(staff, periods, role, window):
     # staff_unavailability memakai waktu lokal WIB tanpa tzinfo, bukan UTC.
-    start = datetime.combine(window.work_date, window.start_time)
-    end = datetime.combine(window.work_date, window.end_time)
+    start = window.starts_at.replace(tzinfo=None)
+    end = window.ends_at.replace(tzinfo=None)
     blocked = {p['staff_user_id'] for p in periods
                if p['starts_at'] < end and p['ends_at'] > start}
     return tuple(sorted(s['id'] for s in staff if s['role'] == role and s['id'] not in blocked))
@@ -94,7 +96,8 @@ def _role_available(staff, periods, role, window):
 
 def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iterable[dict],
                       shifts: Iterable[dict], locations: Iterable[dict],
-                      staff: Iterable[dict], periods: Iterable[dict]) -> WeekInputs:
+                      staff: Iterable[dict], periods: Iterable[dict],
+                      window_overrides: dict[tuple[date, int], ShiftWindow] | None = None, holidays=()) -> WeekInputs:
     """Expand pola Senin–Minggu; override menang hanya pada slot identik.
 
     Tidak mengubah data lama. Slot dengan master tidak valid tetap tampak
@@ -104,6 +107,13 @@ def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iter
     """
     begin, end = week_bounds(week_day)
     weekly, overrides, staff, periods = tuple(weekly), tuple(overrides), tuple(staff), tuple(periods)
+    # Only callers validating existing assignments supply authoritative snapshots.
+    # Generation/publication keep their original master-based input behavior.
+    window_overrides = dict(window_overrides or {})
+    for (day, shift_id), window in window_overrides.items():
+        if (not isinstance(window, ShiftWindow) or window.work_date != day
+                or type(shift_id) is not int or shift_id <= 0 or not begin <= day <= end):
+            raise SchedulingInputError('Identitas snapshot jam tidak valid.')
     shift_map = _unique_map(shifts, lambda r: r['id'])
     location_map = _unique_map(locations, lambda r: (r['duty_type'], r['id']))
     _unique_map(staff, lambda r: r['id'])
@@ -142,7 +152,9 @@ def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iter
             if not shift['is_active']:
                 blockers.append('Master shift tidak aktif.')
             try:
-                window = ShiftWindow(day, shift['start_time'], shift['end_time'])
+                window = window_overrides.get((day, shift_id))
+                if window is None:
+                    window = ShiftWindow(day, shift['start_time'], shift['end_time'])
                 validate_normal_shift(window)
             except SchedulingRuleError as exc:
                 blockers.append(str(exc))
@@ -159,7 +171,7 @@ def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iter
                                 row['id'], shift['name'] if shift else f'Shift #{shift_id}',
                                 location['name'] if location else f'Lokasi #{location_id}',
                                 window, tuple(blockers), candidates))
-    return WeekInputs(begin, end, tuple(slots), len(weekly), len(overrides), len(periods))
+    return WeekInputs(begin, end, tuple(slots), len(weekly), len(overrides), len(periods), tuple(sorted(set(holidays))))
 
 
 def _read_week_on_connection(conn, session, week_day: date) -> WeekInputs:
@@ -170,7 +182,8 @@ def _read_week_on_connection(conn, session, week_day: date) -> WeekInputs:
     return _load_week_snapshot(conn, session, week_day)
 
 
-def _load_week_snapshot(conn, session, week_day: date) -> WeekInputs:
+def _load_week_snapshot(conn, session, week_day: date, *,
+                        window_overrides=None) -> WeekInputs:
     """Pembacaan bersama; pemanggil wajib menjamin snapshot/lock transaksi."""
     require_role(session, 'ADMIN')
     begin, end = week_bounds(week_day)
@@ -180,7 +193,8 @@ def _load_week_snapshot(conn, session, week_day: date) -> WeekInputs:
         weekly=repo.weekly_demands(conn, begin, end), overrides=repo.day_overrides(conn, begin, end),
         shifts=repo.shifts(conn), locations=repo.locations(conn), staff=repo.active_staff(conn),
         periods=repo.unavailability(conn, datetime.combine(begin, time.min),
-                                    datetime.combine(end + timedelta(days=1), time.min)))
+                                    datetime.combine(end + timedelta(days=2), time.min)),
+        window_overrides=window_overrides, holidays=holiday_repo.dates(conn,begin,end))
 
 
 def read_week(session, week_day: date) -> WeekInputs:

@@ -3,6 +3,7 @@ from collections import Counter
 from datetime import date, time, timedelta
 from .admin_workspace import Page
 from ..utils.formatters import date_label
+from ..services.scheduling_rules import parse_shift_clock, shift_clock_key, format_shift_clock
 
 ROLES=('LOKET','POLI','DOKTER')
 BLUE='class:number'; GREEN='class:success'; YELLOW='class:warning'; RED='class:error'; GRAY='class:muted'
@@ -84,11 +85,14 @@ def build(kind,data,title,choices):
         elif kind=='shifts':
             now=data['now'].time();running=[];lines=[]
             for r in rows:
-                a,b=time.fromisoformat(str(r['start_time'])),time.fromisoformat(str(r['end_time']))
-                if r['is_active'] and a<=now<b:running.append(r)
+                a=parse_shift_clock(str(r['start_time']))
+                b=parse_shift_clock(str(r['end_time']), end=True)
+                first,last=shift_clock_key(a),shift_clock_key(b,end=True)
+                if r['is_active'] and first<=shift_clock_key(now)<last:running.append(r)
                 # Jam 24h, skala tetap. Tidak menyiratkan kehadiran.
-                start=(a.hour*60+a.minute)//60;end=(b.hour*60+b.minute+59)//60
-                lines.append(f'{r["name"]}: {a:%H:%M}–{b:%H:%M}  '+('░'*start+'━'*max(0,end-start)+'░'*max(0,24-end)))
+                hour=3_600_000_000
+                start=first//hour;end=(last+hour-1)//hour
+                lines.append(f'{r["name"]}: {a:%H:%M}–{format_shift_clock(b,end=True)}  '+('░'*start+'━'*max(0,end-start)+'░'*max(0,24-end)))
             add('SHIFT BERLANGSUNG',m=metrics(('Dalam jam shift',len(running),GREEN)))
             add('RENTANG WAKTU SHIFT',[f'Waktu snapshot: {now:%H:%M} WIB']+lines[:6]+([f'+ {len(lines)-6} shift lain'] if len(lines)>6 else []) or ['Belum ada shift.'])
         else:add('KETERANGAN',['Aktif berarti master data aktif, bukan sedang beroperasi.'],style='center')

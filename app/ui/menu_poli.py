@@ -424,58 +424,6 @@ def _menu(session: UserSession, duty: service.PoliDuty, bisa_ganti: bool = False
 
 
 def run_poli_dashboard(session: UserSession) -> None:
-    """Satu loop kerja, Poli tetap dipilih kecuali petugas meminta pindah."""
-    try:
-        old = [r for r in checkout.pending(session) if r['work_date'] < datetime.now(timezone(timedelta(hours=7))).date()]
-        if old:
-            choices = [questionary.Choice(
-                f"{r['work_date']} · {r['location']} · {r['shift_name']}", value=r['assignment_id'])
-                for r in old]
-            choices.append(questionary.Choice('Nanti / Kembali', value=None))
-            selected = _choose('Pengingat: ada shift lama belum check-out:', choices)
-            if selected is not None and _confirm('Check-out final untuk shift ini?'):
-                checkout.check_out(session, selected)
-                console.print('[green]Check-out berhasil dicatat.[/green]')
-                pause()
-    except (checkout.CheckoutValidationError, AccessDenied, PsycopgError,
-            DatabaseConnectionError, DatabaseDependencyError, ConfigurationError) as exc:
-        _error(exc)
-    selected_id: int | None = None
-    while True:
-        try:
-            duties = service.list_duties(session)
-            if not duties:
-                clear_and_header("DASHBOARD POLI", "Belum ada penugasan hari ini")
-                console.print("[yellow]Belum ada penugasan Poli hari ini dari Admin.[/yellow]")
-                console.print("[dim]Minta Admin membuat Penugasan Harian, lalu Segarkan.[/dim]\n")
-                action = _choose("Langkah:", [
-                    questionary.Choice("Segarkan data", value="refresh"),
-                    questionary.Choice("Logout", value="logout"),
-                ])
-                if action in (None, "logout"):
-                    return
-                continue
-            duty = _cari_poli_terpilih(duties, selected_id)
-            if duty is None:
-                if selected_id is not None:
-                    selected_id = None
-                    continue
-                return
-            selected_id = duty.assignment_id
-            result = _menu(session, duty, len(duties) > 1)
-            if result == "logout":
-                return
-            if result == "switch":
-                selected_id = None
-        except AccessDenied as exc:
-            _error(exc)
-            return
-        except (
-            service.PoliValidationError,
-            checkout.CheckoutValidationError,
-            DatabaseConnectionError,
-            DatabaseDependencyError,
-            ConfigurationError,
-            PsycopgError,
-        ) as exc:
-            _error(exc)
+    """Compatibility entrypoint: use the same fullscreen operational workflow."""
+    from .menu_clinical import run_clinical_dashboard
+    run_clinical_dashboard(session)

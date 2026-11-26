@@ -9,7 +9,7 @@ from ..utils.permissions import require_role
 from ..repositories import admin_repo, admin_monitor_repo as monitor, admin_dashboard_repo as repo
 from ..repositories.loket_repo import readonly_snapshot
 from . import admin_service as admin
-from .admin_monitor_service import summarize_attendance
+from .admin_monitor_service import summarize_attendance, operational_day
 
 # Setelah penjadwalan dicabut, tidak ada lagi halaman weekly/daily/schedules.
 MASTER = ('users', 'counters', 'clinics', 'rooms', 'shifts')
@@ -24,7 +24,7 @@ def snapshot(session, kind):
         readonly_snapshot(conn)
         admin._authorize(conn, session)
         now = monitor.clock(conn)
-        day = now.date()
+        day = operational_day(conn, now) if kind == 'monitor' else now.date()
         data = dict(day=day, now=now)
         if kind in MASTER:
             data['rows'] = admin_repo.list_records(conn, kind)

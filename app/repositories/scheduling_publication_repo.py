@@ -16,7 +16,7 @@ def lock_publication(conn):
         cur.execute('''LOCK TABLE sirasa.users, sirasa.shifts, sirasa.counters,
             sirasa.clinics, sirasa.rooms, sirasa.operational_weekly_demands,
             sirasa.operational_day_overrides, sirasa.staff_unavailability,
-            sirasa.doctor_clinic_eligibility IN SHARE MODE''')
+            sirasa.doctor_clinic_eligibility, sirasa.daily_shifts IN SHARE MODE''')
 
 
 def insert_assignment(conn, *, user_id, day, shift_id, role, location_id, actor_id):

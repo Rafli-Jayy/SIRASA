@@ -17,7 +17,7 @@ WINDOW=ShiftWindow(DAY,time(7),time(12))
 
 @pytest.fixture
 def db(monkeypatch):
-    old=dict(id=68,user_id=10,work_date=DAY,shift_id=1,duty_type='DOKTER',counter_id=None,clinic_id=None,room_id=3,station_id=None,status='TERJADWAL',start_time=time(7),end_time=time(12),has_attendance=False,has_session=False)
+    old=dict(id=68,user_id=10,work_date=DAY,shift_id=1,duty_type='DOKTER',counter_id=None,clinic_id=None,room_id=3,station_id=None,status='TERJADWAL',start_time=time(7),end_time=time(12),has_attendance=False,has_session=False,shift_active=True,daily_status='TERBUKA')
     slot=DemandSlot(DAY,'DOKTER',1,3,1,'MINGGUAN',2,'Pagi','Ruang Gigi',WINDOW,(),(10,11,12))
     d=dict(old=old,slot=slot,others=[],qualified={3:{10,11,12}},open=set(),affected=[68],overlap=[],now=NOW,staff=[dict(id=i,full_name=f'Dokter {i}',role='DOKTER',is_active=True) for i in (10,11,12)],writes=[],status=('ADMIN',True))
     @contextmanager
@@ -34,7 +34,14 @@ def db(monkeypatch):
     monkeypatch.setattr(s.availability_repo,'overlaps',lambda *a:[{'id':i} for i in d['overlap']])
     monkeypatch.setattr(s.repo,'duty',lambda c,i:deepcopy(d['old']))
     monkeypatch.setattr(s.repo,'open_attendance_staff',lambda c:d['open'])
-    monkeypatch.setattr(s,'_load_week_snapshot',lambda *a:WeekInputs(DAY,DAY+timedelta(days=6),(d['slot'],),1,0,0))
+    # Independent stored snapshot, not reconstructed from the current master or duty.
+    d['stored']=[dict(work_date=DAY,shift_id=1,start_time=time(7),end_time=time(12))]
+    monkeypatch.setattr(s.gen,'stored_windows',lambda c,b,e:deepcopy([r for r in d['stored'] if b<=r['work_date']<=e]))
+    def load_week(conn,session,day,*,window_overrides):
+        assert day==DAY
+        assert window_overrides=={(DAY,1):WINDOW}
+        return WeekInputs(DAY,DAY+timedelta(days=6),(d['slot'],),1,0,0)
+    monkeypatch.setattr(s,'_load_week_snapshot',load_week)
     monkeypatch.setattr(s.gen,'existing_assignments',lambda *a:deepcopy([d['old']]+d['others']))
     monkeypatch.setattr(s.gen,'doctor_room_eligibility',lambda c:d['qualified'])
     monkeypatch.setattr(s.repo,'lock_changes',lambda c:None)
@@ -204,3 +211,19 @@ def test_ui_confirm_closure(ui,db):
     c=ui.StaffAvailabilityController(SimpleNamespace(session=ADMIN,view=View(),message=message))
     asyncio.run(c.replace(p.leave,'Uji izin normal'))
     assert db['old']['status']=='DIBATALKAN' and messages[0][0]=='PENUTUPAN TERSIMPAN'
+
+
+
+def test_rev006_missing_snapshot_rejected(db):
+    db['stored']=[]
+    with pytest.raises(s.leave.AvailabilityError,match='Snapshot'):
+        preview()
+    assert not db['writes']
+
+
+def test_rev006_closed_snapshot_rejected(db):
+    db['old']['daily_status']='DITUTUP'
+    db['stored']=[]
+    with pytest.raises(s.leave.AvailabilityError,match='ditutup'):
+        preview()
+    assert not db['writes']

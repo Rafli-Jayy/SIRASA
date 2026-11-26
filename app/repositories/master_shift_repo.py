@@ -1,5 +1,6 @@
 """Master editing, without modifying any referenced template."""
-from .scheduling_inputs_repo import _rows
+from .scheduling_inputs_repo import _rows, _shift_rows
+from ..services.scheduling_rules import shift_clock_sql
 
 REFERENCES = (
     ('weekly_schedules', 'Jadwal mingguan lama'),
@@ -38,14 +39,14 @@ def usage(conn, shift_id):
 
 
 def lock_shift(conn, shift_id):
-    rows = _rows(conn, '''SELECT id,name,start_time,end_time,is_active
+    rows = _shift_rows(conn, '''SELECT id,name,start_time,end_time::text AS end_time,is_active
         FROM sirasa.shifts WHERE id=%s FOR UPDATE''', (shift_id,))
     return rows[0] if rows else None
 
 
 def update(conn, shift_id, name, start, end, active):
     with conn.cursor() as cur:
-        cur.execute('''UPDATE sirasa.shifts SET name=%s,start_time=%s,end_time=%s,is_active=%s
-            WHERE id=%s RETURNING id''', (name,start,end,active,shift_id))
+        cur.execute('''UPDATE sirasa.shifts SET name=%s,start_time=%s::time,end_time=%s::time,is_active=%s
+            WHERE id=%s RETURNING id''', (name,shift_clock_sql(start),shift_clock_sql(end,end=True),active,shift_id))
         if cur.fetchone() is None:
             raise ValueError('Master shift tidak ditemukan.')

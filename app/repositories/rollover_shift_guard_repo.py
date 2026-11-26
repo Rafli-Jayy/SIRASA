@@ -22,10 +22,9 @@ WITH windows AS (
        AND da.work_date = ANY(%s::date[])
 )
 SELECT DISTINCT work_date FROM windows
- WHERE work_date + end_time +
-       CASE WHEN end_time <= start_time THEN INTERVAL '1 day'
-            ELSE INTERVAL '0 days' END
-       > (statement_timestamp() AT TIME ZONE 'Asia/Jakarta')
+ WHERE end_time <= start_time
+    OR (start_time = TIME '00:00' AND end_time = TIME '24:00')
+    OR work_date + end_time > (statement_timestamp() AT TIME ZONE 'Asia/Jakarta')
  ORDER BY work_date
 """
 

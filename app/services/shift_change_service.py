@@ -1,7 +1,4 @@
-"""004B1: evaluate a time change, without changing any persisted schedule.
-
-Operational consumers still use master hours. No save method or trigger bypass.
-"""
+"""Evaluate a daily time change with neighboring operating dates; no writes."""
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -53,7 +50,10 @@ def evaluate(*, now, day, daily_id, start, end, shifts, duties, sessions,
     except ValueError as exc:
         blockers.append(str(exc))
     for other in shifts:
-        if other.day != day or other.daily_id == daily_id:
+        if abs((other.day - day).days) > 2 or other.daily_id == daily_id:
+            continue
+        if other.day != day and other.daily_id is None and not other.active:
+            # Historical legacy rows without active duties cannot block another date.
             continue
         if other.status == 'DITUTUP':
             if other.active:
@@ -62,7 +62,7 @@ def evaluate(*, now, day, daily_id, start, end, shifts, duties, sessions,
         if other.daily_id is None:
             blockers.append(f'{other.label}: identitas jadwal lama belum lengkap.')
         try:
-            validate_shift_gap(new, ShiftWindow(day, other.start, other.end))
+            validate_shift_gap(new, ShiftWindow(other.day, other.start, other.end))
         except ValueError as exc:
             blockers.append(f'{other.label}: {exc}')
     master = next((m for m in masters if m['id'] == target.shift_id), None)
@@ -100,6 +100,22 @@ def evaluate(*, now, day, daily_id, start, end, shifts, duties, sessions,
                   tuple(dict.fromkeys(blockers)))
 
 
+def read_impact(conn, now, day, daily_id, start, end, *, duties=None):
+    """Shared input snapshot for preview and locked save revalidation."""
+    if type(day) is not date or day < date.min + timedelta(days=2) or day > date.max - timedelta(days=3):
+        raise ValueError('Tanggal tidak mendukung pemeriksaan lintas hari.')
+    begin, end_day = day - timedelta(days=2), day + timedelta(days=2)
+    daily, assignments = calendar_repo.read(conn, begin, end_day)
+    shifts = calendar.build_calendar(now, begin, end_day, daily, assignments, {}).shifts
+    return evaluate(now=now, day=day, daily_id=daily_id, start=start, end=end,
+                    shifts=shifts, duties=repo.duties(conn, day) if duties is None else duties,
+                    sessions=repo.sessions(conn, day),
+                    leave=inputs.unavailability(conn, datetime.combine(day, time.min),
+                        datetime.combine(day + timedelta(days=2), time.min)),
+                    locations=inputs.locations(conn), eligibility=generator.doctor_room_eligibility(conn),
+                    masters=inputs.shifts(conn))
+
+
 def preview(session, day, daily_id, start, end):
     require_role(session, 'ADMIN')
     if type(day) is not date:
@@ -108,11 +124,4 @@ def preview(session, day, daily_id, start, end):
         inputs.begin_read_only(conn)
         management._authorized(conn, session)
         now = generator.database_now(conn).astimezone(WIB)
-        daily, assignments = calendar_repo.read(conn, day, day)
-        shifts = calendar.build_calendar(now, day, day, daily, assignments, {}).on(day)
-        return evaluate(now=now, day=day, daily_id=daily_id, start=start, end=end,
-                        shifts=shifts, duties=repo.duties(conn, day), sessions=repo.sessions(conn, day),
-                        leave=inputs.unavailability(conn, datetime.combine(day, time.min),
-                                                   datetime.combine(day + timedelta(days=1), time.min)),
-                        locations=inputs.locations(conn), eligibility=generator.doctor_room_eligibility(conn),
-                        masters=inputs.shifts(conn))
+        return read_impact(conn, now, day, daily_id, start, end)

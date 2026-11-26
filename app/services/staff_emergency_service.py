@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from ..utils.permissions import require_role
 from . import staff_availability_service as leave
 from . import staff_replacement_service as replacement
-from .scheduling_rules import WIB
+from .scheduling_rules import format_shift_clock, WIB
 
 repo = replacement.repo
 gen = replacement.gen
@@ -34,7 +34,7 @@ def options(session):
                 continue
             if row['work_date'] != now.date() or row['start_time'] <= now.time().replace(tzinfo=None):
                 continue
-            result.append((row['id'], f"#{row['id']} · {staff[row['user_id']]} · {row['duty_type']} · {row['start_time']:%H:%M}–{row['end_time']:%H:%M}"))
+            result.append((row['id'], f"#{row['id']} · {staff[row['user_id']]} · {row['duty_type']} · {row['start_time']:%H:%M}–{format_shift_clock(row['end_time'],end=True)}"))
         return tuple(result)
 
 

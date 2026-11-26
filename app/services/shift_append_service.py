@@ -1,7 +1,7 @@
 """Append one existing master shift without mutating previous dates/shifts.
 
-No custom hours or existing-shift mutation: operational readers still use master
-hours. Existing metadata and historical dependencies are never overwritten.
+No custom hours or existing-shift mutation. Validate effective stored windows
+across dates; preserve existing metadata and historical dependencies.
 """
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -18,6 +18,8 @@ from . import routine_allocation_service as auto
 from . import routine_publish_service as flow
 from . import schedule_calendar_service as calendar
 from . import scheduling_management_service as management
+from . import snapshot_reader_compat as compat
+from .scheduling_generator_service import read_neighbor_context
 from .routine_schedule_service import RoutineShift
 from .scheduling_rules import WIB, ShiftWindow, week_bounds, validate_normal_change, validate_shift_gap
 
@@ -87,12 +89,16 @@ def _options(conn, session, day):
     master_map={m['id']:m for m in masters}
     for s in shifts:
         m=master_map.get(s.shift_id)
-        if not m or (s.start,s.end)!=(m['start_time'],m['end_time']):
+        if not compat.matches_master(s,m) and not compat.verified_snapshot(conn,s,m):
             raise AppendError('Jam harian berbeda dari jam kerja yang digunakan sistem pelayanan. Perlu integrasi sebelum ditambah.')
     dependencies={r['shift_id'] for r in repo.dependencies(conn,day)}
     # Unknown legacy overrides/sessions can represent a closed facility or an
     # untracked shift; don't infer permission to schedule through them.
     unknown=dependencies-set(by_id)
+    # Read both edges of the target date, including open snapshots without duties.
+    duties, stored = read_neighbor_context(conn,day,day)
+    neighbors={(sid,w) for sid,w in stored if w.work_date!=day}
+    neighbors.update((e.shift_id,e.window) for e in duties if e.window.work_date!=day)
     candidates=[]
     for m in masters:
         if not m['is_active']:continue
@@ -108,6 +114,10 @@ def _options(conn, session, day):
                     if s.status=='TERBUKA':
                         try:validate_shift_gap(ShiftWindow(day,s.start,s.end),window)
                         except ValueError as exc:raise AppendError(f'{s.name}: {exc}') from exc
+                for sid,other in sorted(neighbors,key=lambda item:(item[1].starts_at,item[1].ends_at,item[0])):
+                    try:validate_shift_gap(other,window)
+                    except ValueError as exc:
+                        raise AppendError(f'{other.work_date} / shift #{sid}: {exc}') from exc
             except ValueError as exc:reason=str(exc)
         candidates.append(Candidate(r,reason))
     return Options(day,shifts,tuple(candidates),period['id'],index)
@@ -127,17 +137,20 @@ def _prepare(conn,session,day,shift_id):
     if c is None:raise AppendError('Pilihan jam tidak tersedia.')
     if c.reason:raise AppendError(c.reason)
     begin,end=week_bounds(day)
-    existing=tuple(map(auto._existing,gen.existing_assignments(conn,begin,end)))
+    existing, stored = read_neighbor_context(conn,begin,end)
+    window=ShiftWindow(day,c.shift.start,c.shift.end)
     used={e.user_id for e in existing if e.window.work_date==day}
     staff=[s for s in inputs.active_staff(conn) if s['id'] not in used]
-    # Filter same-day duties out of the existing list: the existing allocator
-    # protects full dates. Their staff have already been excluded above.
+    # _options validated all same-day open windows and protected closed history.
+    # Filter the target date only, since the general allocator protects full days.
+    # Same-day staff have already been excluded; keep all neighboring windows.
     proposal,=auto.build_preview((day,),now=gen.database_now(conn),versions=(),
         masters=inputs.shifts(conn),locations=inputs.locations(conn),
         room_clinics={r['id']:r['clinic_id'] for r in allocation_repo.rooms(conn)},
-        staff=staff,periods=inputs.unavailability(conn,datetime.combine(day,time.min),datetime.combine(day+timedelta(days=1),time.min)),
+        staff=staff,periods=inputs.unavailability(conn,window.starts_at.replace(tzinfo=None),window.ends_at.replace(tzinfo=None)),
         eligibility=gen.doctor_room_eligibility(conn),protected={},
-        existing=tuple(e for e in existing if e.window.work_date!=day),special_shift=shift_id)
+        existing=tuple(e for e in existing if e.window.work_date!=day),
+        stored_windows=tuple((sid,w) for sid,w in stored if w.work_date!=day),special_shift=shift_id)
     weekly=[r for r in inputs.weekly_demands(conn,day,day) if r['shift_id']==shift_id]
     proposals,legacy=flow.reconcile_legacy((proposal,),weekly)
     return Plan(opt,proposals[0],legacy,tuple(sorted(allocation_repo.staff_names(conn).items())))

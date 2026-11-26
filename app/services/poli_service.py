@@ -7,11 +7,12 @@ Poli hanya menerima pasien terdaftar dari Loket, tidak menjalankan pemeriksaan d
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import time
+from datetime import date, time
 from decimal import Decimal
 from typing import Any
 
 from . import voice_call_service as voice
+from .scheduling_rules import ShiftEnd
 from ..config import load_settings
 from ..utils.permissions import AccessDenied, require_role
 from ..session import UserSession
@@ -32,13 +33,14 @@ class PoliDuty:
     shift_id: int
     shift_name: str
     start_time: time
-    end_time: time
+    end_time: ShiftEnd
     in_shift: bool
     attendance_id: int | None
     checked_out: bool
     availability: str | None
     clinic_active: bool
     shift_active: bool
+    work_date: date
 
     @property
     def can_check_in(self) -> bool:
@@ -60,6 +62,9 @@ def _pastikan_id_positif(value: int, label: str) -> int:
 
 def _bentuk_penugasan(row: dict[str, Any]) -> PoliDuty:
     """Ubah satu baris hasil query menjadi objek PoliDuty."""
+    work_date = row.get('work_date')
+    if type(work_date) is not date:
+        raise PoliValidationError('Tanggal penugasan Poli tidak valid.')
     return PoliDuty(
         assignment_id=int(row["assignment_id"]),clinic_id=int(row["clinic_id"]),
         clinic_name=row["clinic_name"],shift_id=int(row["shift_id"]),
@@ -68,6 +73,7 @@ def _bentuk_penugasan(row: dict[str, Any]) -> PoliDuty:
         attendance_id=int(row["attendance_id"]) if row["attendance_id"] is not None else None,
         checked_out=row["checked_out_at"] is not None,availability=row["availability"],
         clinic_active=bool(row["clinic_active"]),shift_active=bool(row["shift_active"]),
+        work_date=work_date,
     )
 
 
@@ -139,8 +145,8 @@ def overview(session: UserSession, assignment_id: int) -> dict:
     require_role(session,"POLI")
     with open_connection(load_settings()) as conn:
         duty = _periksa_penugasan_poli(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
-        counts = repo.queue_summary(conn,duty.clinic_id,duty.shift_id)
-        active = repo.called_entries(conn,duty.clinic_id,duty.shift_id)
+        counts = repo.queue_summary(conn,duty.clinic_id,duty.shift_id,duty.work_date)
+        active = repo.called_entries(conn,duty.clinic_id,duty.shift_id,duty.work_date)
         speaker = voice.speaker_snapshot(conn)
         for row in active:
             if row['status'] == 'DIPANGGIL':
@@ -153,7 +159,7 @@ def ready_rooms(session: UserSession, assignment_id: int) -> list[dict]:
     require_role(session,"POLI")
     with open_connection(load_settings()) as conn:
         duty = _pastikan_poli_siap(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
-        return repo.available_rooms(conn,duty.clinic_id,duty.shift_id)
+        return repo.available_rooms(conn,duty.clinic_id,duty.shift_id,duty.work_date)
 
 
 def _cari_ruangan_siap(rooms: list[dict], room_id: int) -> dict:
@@ -177,9 +183,9 @@ def call_next(session: UserSession, assignment_id: int, room_id: int) -> dict:
     with open_connection(load_settings()) as conn:
         duty = _pastikan_poli_siap(conn, session, assignment_id)
         queue_id = _kunci_antrian_poli(conn, duty)
-        rooms = repo.available_rooms(conn, duty.clinic_id, duty.shift_id)
+        rooms = repo.available_rooms(conn, duty.clinic_id, duty.shift_id, duty.work_date)
         room = _cari_ruangan_siap(rooms, room_id)
-        entry = repo.next_waiting(conn, queue_id, duty.clinic_id, duty.shift_id)
+        entry = repo.next_waiting(conn, queue_id, duty.clinic_id, duty.shift_id, duty.work_date)
         if entry is None:
             raise PoliValidationError("Belum ada pasien terdaftar yang menunggu di Poli ini.")
         if int(entry["call_cycles"]) >= 3:
@@ -197,7 +203,7 @@ def call_next(session: UserSession, assignment_id: int, room_id: int) -> dict:
 
 
 def _current_for_change(conn, duty: PoliDuty, queue_id: int) -> dict:
-    record = repo.called_for_update(conn,duty.clinic_id,duty.shift_id,queue_id)
+    record = repo.called_for_update(conn,duty.clinic_id,duty.shift_id,queue_id,duty.work_date)
     if record is None:
         raise PoliValidationError("Nomor sudah tidak aktif pada Poli/shift ini.")
     return record
@@ -247,7 +253,7 @@ def _tentukan_status_terlewat(
     cycle = int(row["call_cycles"])
     if cycle == 1:
         positions = repo.waiting_positions(
-            conn, control_id, row["category"], duty.shift_id
+            conn, control_id, row["category"], duty.shift_id, duty.work_date
         )
         try:
             order = after_five(positions)
@@ -287,7 +293,7 @@ def suspended(session: UserSession, assignment_id: int) -> list[dict]:
     require_role(session,"POLI")
     with open_connection(load_settings()) as conn:
         duty = _periksa_penugasan_poli(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
-        return repo.suspended_entries(conn,duty.clinic_id,duty.shift_id)
+        return repo.suspended_entries(conn,duty.clinic_id,duty.shift_id,duty.work_date)
 
 
 def reactivate(session: UserSession, assignment_id: int, queue_id: int) -> None:
@@ -297,10 +303,10 @@ def reactivate(session: UserSession, assignment_id: int, queue_id: int) -> None:
         duty = _pastikan_poli_siap(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
         ctl_id = _kunci_antrian_poli(conn,duty)
         row = repo.suspended_for_update(conn,duty.clinic_id,duty.shift_id,
-                                        _pastikan_id_positif(queue_id,"Antrean"))
+                                        _pastikan_id_positif(queue_id,"Antrean"), duty.work_date)
         if row is None:
             raise PoliValidationError("Nomor tidak ditangguhkan pada Poli ini.")
-        positions = repo.waiting_positions(conn,ctl_id,row["category"],duty.shift_id)
+        positions = repo.waiting_positions(conn,ctl_id,row["category"],duty.shift_id,duty.work_date)
         order = (positions[-1] if positions else Decimal(0))+Decimal(1024)
         repo.reactivate(conn,queue_id,order)
         repo.log_action(conn,session.user_id,"POLI_REACTIVATE","queue_entries",
@@ -312,4 +318,4 @@ def public_screen(session: UserSession, assignment_id: int) -> list[dict]:
     require_role(session,"POLI")
     with open_connection(load_settings()) as conn:
         duty = _periksa_penugasan_poli(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
-        return repo.public_calls(conn,duty.clinic_id,duty.shift_id)
+        return repo.public_calls(conn,duty.clinic_id,duty.shift_id,duty.work_date)

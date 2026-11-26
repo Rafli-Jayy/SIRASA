@@ -8,7 +8,8 @@ from typing import Iterable
 from ..repositories import daily_shift_reconciliation_repo as repo
 from ..utils.permissions import require_role, AccessDenied
 from .daily_shift_identity import DailyShift, rank_open_shifts
-from .scheduling_rules import ShiftWindow, SchedulingRuleError, week_bounds
+from .scheduling_rules import ShiftWindow, ShiftEnd, SchedulingRuleError, week_bounds, validate_shift_gap
+from .scheduling_generator_service import read_neighbor_context
 
 
 class ReconciliationError(ValueError):
@@ -21,7 +22,7 @@ class ShiftDraft:
     shift_id: int
     name: str
     start: time
-    end: time
+    end: ShiftEnd
     active_ids: tuple[int, ...]
     history_ids: tuple[int, ...]
     existing_id: int | None
@@ -69,7 +70,7 @@ def normalize_weeks(days: Iterable[date]):
     return weeks
 
 
-def build_week(day, data, today):
+def build_week(day, data, today, *, neighbors=()):
     begin, end = week_bounds(day)
     blockers = []
     fingerprint = tuple((k, tuple(tuple(sorted(r.items())) for r in sorted(v, key=lambda r:r['id'])))
@@ -127,6 +128,12 @@ def build_week(day, data, today):
         rows.append(ShiftDraft(d,sid,master['name'],start,end_time,active,history,old['id'] if old else None))
     try:
         rank_open_shifts(identity)
+        # The selected week's internal gaps are checked above. Only use
+        # outside dates here, including open snapshots with no staff yet.
+        for shift in identity:
+            for neighbor in neighbors:
+                if not begin <= neighbor.work_date <= end:
+                    validate_shift_gap(shift.window, neighbor)
     except SchedulingRuleError as exc:
         blockers.append(str(exc))
     return WeekDraft(begin,end,period_id,tuple(rows),tuple(blockers),fingerprint)
@@ -137,7 +144,13 @@ def _load(conn, session, weeks):
     today=repo.check_database(conn)
     if repo.account_status(conn,session.user_id)!=('ADMIN',True):
         raise AccessDenied('Sesi Admin tidak aktif atau role berubah.')
-    return ReconciliationPlan(tuple(build_week(w,repo.snapshot(conn,*week_bounds(w)),today) for w in weeks))
+    drafts = []
+    for w in weeks:
+        begin, end = week_bounds(w)
+        duties, stored = read_neighbor_context(conn, begin, end)
+        neighbors = tuple(d.window for d in duties) + tuple(window for _, window in stored)
+        drafts.append(build_week(w, repo.snapshot(conn, begin, end), today, neighbors=neighbors))
+    return ReconciliationPlan(tuple(drafts))
 
 
 def _preview_on_connection(conn,session,weeks):

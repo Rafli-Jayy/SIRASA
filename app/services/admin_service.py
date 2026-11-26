@@ -15,6 +15,7 @@ from ..utils.security import hash_password
 from ..session import UserSession
 from ..db import open_connection
 from ..repositories import admin_repo
+from .scheduling_rules import ShiftWindow, parse_shift_clock, validate_normal_shift
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,50}$")
 CODE_RE = re.compile(r"^[A-Z0-9_-]{1,20}$")
@@ -214,9 +215,12 @@ def create_counter(session: UserSession, code: str, name: str) -> int:
 
 
 def create_shift(session: UserSession, name: str, starts: str, ends: str) -> int:
-    start, end = _time(starts, "Jam mulai"), _time(ends, "Jam selesai")
-    if start >= end:
-        raise AdminValidationError("Jam selesai harus lebih besar dari jam mulai.")
+    try:
+        start = parse_shift_clock(str(starts))
+        end = parse_shift_clock(str(ends), end=True)
+        validate_normal_shift(ShiftWindow(date(2000, 1, 1), start, end))
+    except ValueError as exc:
+        raise AdminValidationError(str(exc)) from exc
     return _create_master(session, "shift", "shifts",
                           (_text(name, "Nama shift", 40), start, end))
 

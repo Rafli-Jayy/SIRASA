@@ -92,9 +92,9 @@ def test_update_query_only_daily_row():
         def fetchone(self):return (8,)
     cur=Cursor();conn=SimpleNamespace(cursor=lambda:cur)
     i=plan().impact;svc.repo.update_time(conn,i)
-    assert 'UPDATE sirasa.daily_shifts SET start_time=%s,end_time=%s' in cur.sql
+    assert 'UPDATE sirasa.daily_shifts SET start_time=%s::time,end_time=%s::time' in cur.sql
     assert 'shift_index IS NOT DISTINCT FROM %s' in cur.sql
-    assert cur.args==(i.new.start_time,i.new.end_time,i.daily_id,i.day,i.shift_id,i.old.start_time,i.old.end_time,i.index)
+    assert cur.args==(i.new.start_time.isoformat(),i.new.end_time.isoformat(),i.daily_id,i.day,i.shift_id,i.old.start_time.isoformat(),i.old.end_time.isoformat(),i.index)
     cur.fetchone=lambda:None
     with pytest.raises(ValueError):svc.repo.update_time(conn,i)
 

@@ -4,13 +4,14 @@ Preview in memory; configuration and assignment writes share one transaction.
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from ..repositories import scheduling_inputs_repo as inp
+from ..repositories import holiday_repo
 from ..repositories import scheduling_management_repo as cfg
 from ..repositories import scheduling_generator_repo as gen
 from ..repositories import scheduling_wizard_repo as repo
 from ..utils.permissions import require_role, AccessDenied
 from . import scheduling_management_service as management
 from . import scheduling_publication_service as pub
-from .scheduling_generator_service import SchedulePreview, build_schedule_preview, _duty_from_row, _doctor_mapping
+from .scheduling_generator_service import SchedulePreview, build_schedule_preview, read_neighbor_context, _doctor_mapping
 from .scheduling_inputs_service import build_week_inputs, read_week
 from .scheduling_rules import WIB, ShiftWindow, validate_normal_change, week_bounds
 
@@ -60,6 +61,8 @@ def _prepare(conn, session, day, shift_id, selected):
     if type(shift_id) is not int or shift_id <= 0:
         raise WizardError('ID shift tidak valid.')
     begin, end = week_bounds(day)
+    holidays = holiday_repo.dates(conn,begin,end)
+    if day in holidays:raise WizardError("Tanggal merupakan hari libur.")
     now = gen.database_now(conn).astimezone(WIB)
     if day <= now.date():
         raise WizardError('Wizard ini hanya untuk tanggal mendatang, bukan hari ini atau lampau.')
@@ -88,7 +91,7 @@ def _prepare(conn, session, day, shift_id, selected):
     staff = inp.active_staff(conn)
     periods = inp.unavailability(conn, datetime.combine(begin,time.min), datetime.combine(end+timedelta(days=1),time.min))
     def build(rows):
-        return build_week_inputs(day,weekly=rows,overrides=overrides,shifts=shifts,locations=locations,staff=staff,periods=periods)
+        return build_week_inputs(day,weekly=rows,overrides=overrides,shifts=shifts,locations=locations,staff=staff,periods=periods,holidays=holidays)
     before = build(weekly)
     existing = {(s.duty_type,s.location_id):s for s in before.slots if s.day==day and s.shift_id==shift_id}
     new = []
@@ -106,9 +109,9 @@ def _prepare(conn, session, day, shift_id, selected):
     if new and cfg.has_dependencies(conn,shift_id,day,day):
         raise WizardError('Ada penugasan/override di shift ini; penambahan kebutuhan harus ditinjau lewat pengelolaan jadwal.')
     inputs = build([*weekly,*new])
-    duties = tuple(_duty_from_row(r) for r in gen.existing_assignments(conn,begin,end))
+    duties, windows = read_neighbor_context(conn, begin, end)
     mapping = _doctor_mapping(conn,inputs)
-    plan = build_schedule_preview(inputs,now=now,existing=duties,doctor_room_eligibility=mapping)
+    plan = build_schedule_preview(inputs,now=now,existing=duties,stored_windows=windows,doctor_room_eligibility=mapping)
     blockers = list(pub.publication_blockers(plan))
     for p in plan.slots:
         target = p.slot.day == day and p.slot.shift_id == shift_id

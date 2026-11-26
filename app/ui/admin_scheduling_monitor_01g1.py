@@ -1,4 +1,5 @@
 """01G1: read-only pages inside the Admin scheduling workspace."""
+from ..services.scheduling_rules import format_shift_clock
 from datetime import date
 from .admin_workspace import Page, Field
 from ..services import scheduling_monitor_service as service
@@ -11,7 +12,7 @@ def _slot_lines(report, day):
     rows = []
     for p in report.slots_on(day):
         s = p.slot
-        hours = f'{s.window.start_time:%H:%M}–{s.window.end_time:%H:%M}' if s.window else 'Jam tidak valid'
+        hours = f'{s.window.start_time:%H:%M}–{format_shift_clock(s.window.end_time, end=True)}' if s.window else 'Jam tidak valid'
         state = 'BELUM TERISI (ADA USULAN)' if p.state == 'USULAN' else p.state
         rows.append(f'{hours} · {s.shift_name} · {s.duty_type} · {s.location_name}')
         rows.append(f'  {len(p.existing_ids)}/{s.needed} terjadwal · {state} · {s.source}')

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import Any
 from ..realtime import publish_change
+from ..services.scheduling_rules import shift_clock_sql
+from .scheduling_inputs_repo import _decode_shift_ends
 
 
 _LIST_QUERIES = {
@@ -17,7 +19,7 @@ _LIST_QUERIES = {
                    FROM sirasa.rooms r JOIN sirasa.clinics c ON c.id=r.clinic_id
                    ORDER BY c.code, r.code""",
     "counters": """SELECT id, code, name, is_active FROM sirasa.counters ORDER BY code""",
-    "shifts": """SELECT id, name, start_time, end_time, is_active
+    "shifts": """SELECT id, name, start_time, end_time::text AS end_time, is_active
                     FROM sirasa.shifts ORDER BY start_time""",
     "weekly": """SELECT ws.id, u.username, u.full_name AS staff_name, ws.weekday, s.name AS shift,
                      ws.duty_type, ws.valid_from, ws.valid_until, ws.is_active,
@@ -46,7 +48,7 @@ _LIST_QUERIES = {
                     END AS location_name
                     FROM sirasa.duty_assignments da
                     JOIN sirasa.users u ON u.id=da.user_id
-                    JOIN sirasa.shifts s ON s.id=da.shift_id
+                    JOIN LATERAL sirasa.effective_shift_window_004b3(da.work_date, da.shift_id) s ON TRUE
                     LEFT JOIN sirasa.ticket_stations st ON st.id=da.station_id
                     LEFT JOIN sirasa.counters ctr ON ctr.id=da.counter_id
                     LEFT JOIN sirasa.clinics cl ON cl.id=da.clinic_id
@@ -64,7 +66,7 @@ _INSERT_MASTER = {
     "counter": """INSERT INTO sirasa.counters (code, name)
                  VALUES (%s, %s) RETURNING id""",
     "shift": """INSERT INTO sirasa.shifts (name, start_time, end_time)
-               VALUES (%s, %s, %s) RETURNING id""",
+               VALUES (%s, %s::time, %s::time) RETURNING id""",
 }
 
 
@@ -80,7 +82,7 @@ def _fetch_records(connection, sql: str) -> list[dict[str, Any]]:
     with connection.cursor() as cursor:
         cursor.execute(sql)
         columns = [column.name for column in cursor.description]
-        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        return _decode_shift_ends([dict(zip(columns, row)) for row in cursor.fetchall()])
 
 
 def list_records(connection, kind: str) -> list[dict[str, Any]]:
@@ -143,6 +145,9 @@ def set_staff_active(connection, staff_id: int, is_active: bool) -> None:
 
 def create_master(connection, kind: str, values: tuple[Any, ...]) -> int:
     """Tambah Poli/Ruang/Loket/Shift berdasarkan query yang ditetapkan."""
+    if kind == "shift":
+        name, start, end = values
+        values = (name, shift_clock_sql(start), shift_clock_sql(end, end=True))
     return _one_id(connection, _INSERT_MASTER[kind], values)
 
 

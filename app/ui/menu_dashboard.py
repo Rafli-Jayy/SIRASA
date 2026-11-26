@@ -32,9 +32,9 @@ def run_dashboard(session: UserSession, *, show_opening=True) -> None:
             run_loket_dashboard(session, show_opening=False)
         return
 
-    if session.role == "POLI":
-        from .menu_poli import run_poli_dashboard
-        run_poli_dashboard(session)
+    if session.role in ("POLI", "DOKTER"):
+        from .menu_clinical import run_clinical_dashboard
+        run_clinical_dashboard(session, show_opening=show_opening)
         return
 
     while True:

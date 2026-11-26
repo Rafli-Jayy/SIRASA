@@ -1,23 +1,43 @@
 """Pembacaan monitoring Admin. Tidak mengunci antrean atau mengubah data."""
 from .loket_repo import _DAILY_STREAK
+from .scheduling_inputs_repo import _decode_shift_ends
 
 
 def fetch(connection, sql, params=()):
     with connection.cursor() as cursor:
         cursor.execute(sql, params)
         columns = [c.name for c in cursor.description]
-        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        return _decode_shift_ends([dict(zip(columns, row)) for row in cursor.fetchall()])
 
 
 def clock(connection):
     return fetch(connection, "SELECT transaction_timestamp() AT TIME ZONE 'Asia/Jakarta' AS wib")[0]['wib']
 
 
+def active_service_dates(connection, day):
+    """Read active dates from scheduled assignments and effective snapshots."""
+    rows = fetch(connection, """
+        WITH shift_keys AS (
+            SELECT DISTINCT work_date,shift_id FROM sirasa.duty_assignments
+             WHERE status='TERJADWAL' AND work_date=%s::date
+        )
+        SELECT DISTINCT k.work_date
+          FROM shift_keys k
+          JOIN LATERAL sirasa.effective_shift_window_004b3(k.work_date,k.shift_id) w ON TRUE
+         WHERE w.is_active AND w.daily_status IS DISTINCT FROM 'DITUTUP'
+           AND w.starts_at <= transaction_timestamp()
+           AND transaction_timestamp() < w.ends_at
+         ORDER BY k.work_date
+    """, (day,))
+    return tuple(row['work_date'] for row in rows)
+
+
 def attendance(connection, day):
     return fetch(connection, """
-        SELECT da.id, da.duty_type AS role, da.status AS assignment_status,
+        SELECT da.id, da.work_date, da.duty_type AS role, da.status AS assignment_status,
                u.full_name AS staff, (u.is_active AND u.role=da.duty_type) AS account_active,
-               s.name AS shift, s.start_time, s.end_time, s.is_active AS shift_active,
+               s.name AS shift, s.start_time, s.end_time::text AS end_time, s.is_active AS shift_active,
+               s.daily_status,
                COALESCE(ct.name, cl.name, r.name) AS location,
                da.counter_id, COALESCE(da.clinic_id,r.clinic_id) AS clinic_id,
                da.room_id, da.shift_id,
@@ -26,7 +46,7 @@ def attendance(connection, day):
                a.checked_out_at AT TIME ZONE 'Asia/Jakarta' AS check_out, a.availability
           FROM sirasa.duty_assignments da
           JOIN sirasa.users u ON u.id=da.user_id
-          JOIN sirasa.shifts s ON s.id=da.shift_id
+          JOIN LATERAL sirasa.effective_shift_window_004b3(da.work_date, da.shift_id) s ON TRUE
           LEFT JOIN sirasa.attendances a ON a.assignment_id=da.id
           LEFT JOIN sirasa.counters ct ON ct.id=da.counter_id
           LEFT JOIN sirasa.clinics cl ON cl.id=da.clinic_id
@@ -125,13 +145,15 @@ def poli(connection, day, now):
         GROUP BY c.id,c.name,c.is_active,c.code ORDER BY c.code,c.id
     """, (day,))
     sessions = fetch(connection, """
-        SELECT cs.id, cs.clinic_id,s.name AS shift,s.start_time,s.end_time,
-               CASE WHEN c.is_active AND s.is_active AND %s >= s.start_time AND %s < s.end_time
+        SELECT cs.id, cs.clinic_id,s.name AS shift,s.start_time,s.end_time::text AS end_time,
+               CASE WHEN c.is_active AND s.is_active AND s.daily_status IS DISTINCT FROM 'DITUTUP'
+                         AND s.starts_at <= transaction_timestamp()
+                         AND transaction_timestamp() < s.ends_at
                     THEN sirasa.available_clinic_slots(cs.id) ELSE NULL END AS slots
-        FROM sirasa.clinic_sessions cs JOIN sirasa.shifts s ON s.id=cs.shift_id
+        FROM sirasa.clinic_sessions cs JOIN LATERAL sirasa.effective_shift_window_004b3(cs.service_date, cs.shift_id) s ON TRUE
         JOIN sirasa.clinics c ON c.id=cs.clinic_id
         WHERE cs.service_date=%s ORDER BY s.start_time,cs.id
-    """, (now.time(),now.time(),day))
+    """, (day,))
     rooms = fetch(connection, """
         SELECT r.id,r.clinic_id,r.name,r.is_active,q.status,t.daily_number,t.service_date,
                (e.id IS NOT NULL) AS exam_active, et.daily_number AS exam_number, et.service_date AS exam_date
@@ -148,11 +170,11 @@ def poli(connection, day, now):
 # Hanya kolom operasional; tidak mengambil identitas pasien, JSON audit atau rahasia akun.
 HISTORY = {
     'attendance': """SELECT da.id, da.work_date, u.full_name AS staff,da.duty_type AS role,
-                      da.status AS assignment_status,s.name AS shift,s.start_time,s.end_time,
+                      da.status AS assignment_status,s.name AS shift,s.start_time,s.end_time::text AS end_time,
                       COALESCE(ct.name,cl.name,r.name) AS location,
                       a.checked_in_at AT TIME ZONE 'Asia/Jakarta' AS check_in,
                       a.checked_out_at AT TIME ZONE 'Asia/Jakarta' AS check_out,a.availability
-                FROM sirasa.duty_assignments da JOIN sirasa.users u ON u.id=da.user_id JOIN sirasa.shifts s ON s.id=da.shift_id
+                FROM sirasa.duty_assignments da JOIN sirasa.users u ON u.id=da.user_id JOIN LATERAL sirasa.effective_shift_window_004b3(da.work_date, da.shift_id) s ON TRUE
                 LEFT JOIN sirasa.attendances a ON a.assignment_id=da.id LEFT JOIN sirasa.counters ct ON ct.id=da.counter_id
                 LEFT JOIN sirasa.clinics cl ON cl.id=da.clinic_id LEFT JOIN sirasa.rooms r ON r.id=da.room_id
                 WHERE da.work_date >= %s AND da.work_date <= %s AND da.duty_type IN ('LOKET','POLI','DOKTER')

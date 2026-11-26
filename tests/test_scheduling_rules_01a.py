@@ -16,15 +16,15 @@ def at(hour, minute=0, *, day=DAY):
 
 
 @pytest.mark.parametrize("start,end", [(0, 23), (6, 12), (17, 22)])
-def test_legacy_outside_normal_range_rejected(start, end):
-    with pytest.raises(rules.SchedulingRuleError):
-        rules.validate_normal_shift(shift(start, end))
+def test_rev006_outside_old_normal_range_accepted(start, end):
+    rules.validate_normal_shift(shift(start, end))
 
 
 def test_normal_boundary():
     rules.validate_normal_shift(shift(7, 21, end_min=30))
+    rules.validate_normal_shift(rules.ShiftWindow(DAY, time(18), rules.END_OF_DAY))
     with pytest.raises(rules.SchedulingRuleError):
-        rules.validate_normal_shift(shift(7, 21, end_min=31))
+        rules.validate_normal_shift(rules.ShiftWindow(DAY, time(0), rules.END_OF_DAY))
 
 
 @pytest.mark.parametrize("start,end", [(12, 12), (22, 7)])
@@ -110,7 +110,7 @@ def test_partial_week_generation_no_retroactive_no_holiday():
 
 def test_partial_generation_rejects_invalid_master_not_silent_shift():
     with pytest.raises(rules.SchedulingRuleError):
-        rules.eligible_generation_windows(at(9), DAY, [shift(0, 23, day=DAY + timedelta(days=1))])
+        rules.eligible_generation_windows(at(9), DAY, [rules.ShiftWindow(DAY + timedelta(days=1), time(0), rules.END_OF_DAY)])
 
 
 def test_h3_reminder_only_when_next_not_ready():

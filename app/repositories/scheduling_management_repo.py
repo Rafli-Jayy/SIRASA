@@ -1,5 +1,6 @@
 """01D2 — konfigurasi jadwal, SQL berparameter, transaksi milik service."""
 from .scheduling_inputs_repo import _rows
+from ..services.scheduling_rules import shift_clock_sql
 
 
 def lock_configuration(conn):
@@ -39,7 +40,8 @@ def has_dependencies(conn, shift_id, start, end):
 
 def insert_shift(conn, name, start, end):
     with conn.cursor() as cur:
-        cur.execute('INSERT INTO sirasa.shifts (name,start_time,end_time) VALUES (%s,%s,%s) RETURNING id', (name,start,end))
+        cur.execute('INSERT INTO sirasa.shifts (name,start_time,end_time) VALUES (%s,%s::time,%s::time) RETURNING id',
+                    (name,shift_clock_sql(start),shift_clock_sql(end,end=True)))
         return int(cur.fetchone()[0])
 
 

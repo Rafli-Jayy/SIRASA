@@ -63,20 +63,22 @@ class PeriodMonitor:
             next_period_ready=self.following.coverage == 'TERISI SESUAI VALIDASI')
 
 
-def build_monitor(snapshot: WeekInputs, now: datetime, existing=(), doctor_mapping=None) -> WeekMonitor:
-    existing = tuple(e for e in existing if snapshot.begin <= e.window.work_date <= snapshot.end)
+def build_monitor(snapshot: WeekInputs, now: datetime, existing=(), doctor_mapping=None, *, stored_windows=()) -> WeekMonitor:
+    # Neighbors affect validation, not the displayed assignment counts.
+    existing = tuple(existing)
     plan = generator.build_schedule_preview(snapshot, now=now, existing=existing,
+                                            stored_windows=stored_windows,
                                             doctor_room_eligibility=doctor_mapping)
     keys = {(s.day, s.duty_type, s.shift_id, s.location_id) for s in snapshot.slots}
-    outside = tuple(sorted((e for e in existing if e.key not in keys),
+    outside = tuple(sorted((e for e in existing if snapshot.begin <= e.window.work_date <= snapshot.end and e.key not in keys),
                            key=lambda e: (e.window.starts_at, e.assignment_id)))
     return WeekMonitor(now.astimezone(WIB), plan, outside)
 
 
 def _load(conn, session, day, now):
     snapshot = _load_week_snapshot(conn, session, day)
-    existing = tuple(generator._duty_from_row(r) for r in repo.existing_assignments(conn, snapshot.begin, snapshot.end))
-    return build_monitor(snapshot, now, existing, generator._doctor_mapping(conn, snapshot))
+    existing, windows = generator.read_neighbor_context(conn, snapshot.begin, snapshot.end)
+    return build_monitor(snapshot, now, existing, generator._doctor_mapping(conn, snapshot), stored_windows=windows)
 
 
 def read_week(session, day: date | None = None) -> WeekMonitor:

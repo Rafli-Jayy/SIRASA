@@ -13,6 +13,7 @@ from ..db import DatabaseConnectionError, DatabaseDependencyError, PsycopgError
 from ..session import UserSession
 from ..services import loket_service as loket
 from ..services import checkout_service as checkout
+from ..services.scheduling_rules import ShiftWindow
 from ..services.voice_call_service import call_label
 from ..utils.formatters import date_label, time_label
 from ..utils.permissions import AccessDenied
@@ -48,8 +49,11 @@ def duty_status(d):
         return 'Loket / shift nonaktif'
     if d.checked_out:
         return 'Sudah check-out'
+    if d.soft_closing:return 'Soft Closing · selesaikan tiket shift asal'
+    if d.checkout_seconds is not None:return f'Auto check-out: {d.checkout_seconds} detik'
+    if d.preparation:return 'Persiapan H-15 · belum boleh melayani'
     if not d.in_shift:
-        return 'Di luar jam shift'
+        return 'Di luar jam shift' 
     if d.can_check_in:
         return 'Belum check-in'
     if d.can_work:
@@ -115,7 +119,8 @@ def dashboard_page(info):
     elif not upcoming:
         upcoming.append(line('Tidak ada pasien menunggu', 'muted'))
     upcoming.append(line('Perkiraan · seluruh Loket', 'muted'))
-    return Page('Dashboard Loket', monitor(info) + active + card_lines('ANTREAN SELANJUTNYA', upcoming)
+    closing = [line('SOFT CLOSING · hanya tiket shift asal', 'warning')] if d.soft_closing else ([line('Penerbitan tiket ditutup H-10', 'warning')] if not d.can_issue else [])
+    return Page('Dashboard Loket', monitor(info) + closing + active + card_lines('ANTREAN SELANJUTNYA', upcoming)
                 + [line('MENU PELAYANAN', 'title')],
                 [Choice('01  Panggilan & Pendaftaran Pasien', 'calls'), Choice('02  Penerbitan Tiket Antrean', 'tickets'),
                  Choice('03  Shift & Penugasan Loket', 'shift'), LOGOUT], d.assignment_id, d, speaker=info.get('speaker'))
@@ -144,8 +149,8 @@ def shift_lines(session, d, totals):
     timing = []
     if d.work_date and d.observed_at:
         now = d.observed_at.astimezone(WIB)
-        start = datetime.combine(d.work_date, d.start_time, tzinfo=WIB)
-        end = datetime.combine(d.work_date, d.end_time, tzinfo=WIB)
+        window = ShiftWindow(d.work_date, d.start_time, d.end_time)
+        start, end = window.starts_at, window.ends_at
         span = (end-start).total_seconds()
         if span > 0:
             ratio = min(1., max(0., (now-start).total_seconds()/span))
@@ -202,17 +207,18 @@ def ticket_page(info, ticket=None, notice='', failed=False):
     if ticket:
         receipt = [line(ticket.display_number, 'number'), line(ticket.category, 'title'),
                    line(f'{ticket.counter_name} · {date_label(ticket.service_date)}'),
+                   line('Poli tujuan: ' + ticket.clinic_name),
                    line('Simpan nomor hingga pelayanan selesai.', 'muted')]
         last = info['last_number']
         if last and last != ticket.number:
             receipt.append(line(f'Nomor terakhir seluruh loket: {last:03d}', 'muted'))
         lines += card_lines('TIKET TERBIT DI LOKET INI', receipt)
     choices = []
-    if info.get('can_work'):
+    if info.get('can_issue',info.get('can_work')):
         lines.append(line('Pilih kategori pasien baru.', 'title'))
         choices += [Choice('Terbitkan Tiket Reguler', 'REGULER'), Choice('Terbitkan Tiket Prioritas', 'PRIORITAS')]
     else:
-        lines.append(line('Penugasan tidak aktif. Penerbitan tiket tidak tersedia.', 'warning'))
+        lines.append(line('Penerbitan tiket tidak tersedia (cutoff H-10, soft closing atau penugasan tidak aktif).', 'warning'))
     return Page('02 / Penerbitan Tiket', lines, choices + [BACK],
                 info.get('can_work'), info, notice, failed)
 
@@ -299,11 +305,23 @@ class LoketController:
             action, info = await self.live('02 / Penerbitan Tiket', load, retained=receipt)
             if action in (None, 'back'):
                 return
-            if not await self.confirm('Konfirmasi Penerbitan', monitor(info, tickets=True),
-                                      f'Terbitkan satu tiket {action.title()}?'):
-                continue
             try:
-                ticket = await self.read(loket.issue_ticket, duty.assignment_id, action)
+                destinations = await self.read(loket.list_capacity_destinations, duty.assignment_id)
+                available = {r['id']: r for r in destinations if r['free_slots'] > 0}
+                details = [line(f"{r['name']}: {r['free_slots']} slot" + (f" — {r['reason']}" if not r['free_slots'] else ''),
+                                'muted' if not r['free_slots'] else 'success') for r in destinations]
+                if not available:
+                    notice, failed = 'Tidak ada kapasitas tiket baru. ' + ('; '.join(dict.fromkeys(r['reason'] for r in destinations)) or 'Poli belum tersedia.'), True
+                    continue
+                chosen, _ = await self.view.menu(Page('Pilih Poli Tujuan', details + [line('Kapasitas diperiksa ulang saat konfirmasi.', 'muted')],
+                    [Choice(f"{r['name']} · {r['free_slots']} slot", r['id']) for r in available.values()] + [BACK]))
+                if chosen not in available:
+                    continue
+                target = available[chosen]
+                if not await self.confirm('Konfirmasi Penerbitan', monitor(info, tickets=True) + [line('Poli tujuan: ' + target['name'])],
+                                          f'Terbitkan satu tiket {action.title()}?'):
+                    continue
+                ticket = await self.read(loket.issue_ticket, duty.assignment_id, action, chosen)
                 notice, failed = 'Tiket berhasil diterbitkan. Pilih kategori untuk pasien berikutnya.', False
             except ERRORS as exc:
                 notice, failed = message(exc), True
@@ -378,24 +396,27 @@ class LoketController:
 
     async def registration(self, duty, info):
         c = info['current']
-        values, selected, notice = ['', ''], None, ''
-        clinics = await self.read(loket.list_clinics, duty.assignment_id)
-        if not clinics:
-            return '', 'Belum ada Poli aktif. Hubungi Admin.', True
-        names = dict(clinics)
+        values, notice = ['', ''], ''
+        try:
+            selected, target_name = await self.read(loket.registration_destination, duty.assignment_id)
+        except AccessDenied:
+            raise
+        except ERRORS as exc:
+            return '', message(exc), True
+        names = {selected: target_name}
         while True:
-            result = await self.view.form('Pendaftaran Pasien', patient_lines(c) + stage_lines(2) + [line('Gunakan identitas fiktif enam digit, bukan NIK asli.', 'muted')],
-                [('ID pasien (6 digit)', values[0]), ('Nama lengkap pasien', values[1])],
-                clinics=clinics, selected=selected, notice=notice)
+            result = await self.view.form('Pendaftaran Pasien', patient_lines(c) + stage_lines(2) + [line('Gunakan identitas fiktif enam digit, bukan NIK asli.', 'muted'),
+                line('Poli tujuan: ' + target_name + ' (terkunci)', 'title')],
+                [('ID pasien (6 digit)', values[0]), ('Nama lengkap pasien', values[1])], notice=notice)
             if result is None:
                 return '', 'Pengisian ditutup. Pendaftaran masih aktif.', False
-            values, selected = result
-            # Validasi bisnis tetap di service. Pemeriksaan kecil di UI untuk bantuan input.
-            if len(values[0]) != 6 or not values[0].isascii() or not values[0].isdigit() or not 2 <= len(values[1].strip()) <= 120 or selected not in names:
-                notice = 'Isi ID tepat 6 digit, nama 2–120 karakter dan pilih Poli.'
+            values, _ = result
+            if len(values[0]) != 6 or not values[0].isascii() or not values[0].isdigit() or not 2 <= len(values[1].strip()) <= 120:
+                notice = 'Isi ID tepat 6 digit dan nama 2–120 karakter.'
                 continue
+
             lines = patient_lines(c) + stage_lines(2) + [line('ID pasien : ' + values[0]), line('Nama      : ' + values[1]),
-                      line('Poli      : ' + names[selected]), line('Kapasitas akan divalidasi oleh sistem.', 'muted')]
+                      line('Poli      : ' + names[selected]), line('Kapasitas sudah direservasi saat penerbitan tiket.', 'muted')]
             if not await self.confirm('Konfirmasi Pendaftaran', lines, 'Simpan pendaftaran ini?'):
                 continue
             try:
@@ -497,8 +518,7 @@ class LoketController:
     async def remind_old_open(self):
         # Satu kali saat login; tidak otomatis melakukan check-out saat refresh.
         rows = await self.read(checkout.pending)
-        today = datetime.now(WIB).date()
-        old = [r for r in rows if r['work_date'] < today]
+        old = [r for r in rows if r['old_pending']]
         if not old:
             return
         choices = [Choice(f"{r['work_date']} · {r['location']} · {r['shift_name']}", r['assignment_id']) for r in old]
@@ -549,6 +569,7 @@ class LoketController:
             def shift():
                 d, totals = loket.duty_details(self.session, self.selected_id)
                 choices = []
+                if d.can_rest:choices.append(Choice('Istirahat 15 menit', 'rest'))
                 if d.attendance_id is not None and not d.checked_out:
                     choices.append(Choice('Selesai Bertugas / Check-out', 'checkout'))
                 if multiple:
@@ -556,6 +577,9 @@ class LoketController:
                 return Page('03 / Shift & Penugasan', shift_lines(self.session, d, totals),
                             choices + [BACK], d.assignment_id if d else None, d)
             result, _ = await self.live('03 / Shift & Penugasan', shift)
+            if result == 'rest':
+                if await self.confirm('Konfirmasi Istirahat', [], 'Mulai istirahat 15 menit?'):
+                    await self.read(loket.rest,self.selected_id)
             if result == 'checkout':
                 await self.check_out_selected(self.selected_id)
             if result == 'switch':

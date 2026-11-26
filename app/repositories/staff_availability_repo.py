@@ -1,5 +1,5 @@
 """01F1: operasi periode ketidaktersediaan; transaksi dikelola service."""
-from .scheduling_inputs_repo import _rows
+from .scheduling_inputs_repo import _rows, _shift_rows
 import json
 
 
@@ -8,7 +8,7 @@ def lock_changes(conn):
         cur.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE')
         cur.execute("SET LOCAL lock_timeout = '3s'")
         cur.execute('LOCK TABLE sirasa.duty_assignments IN SHARE ROW EXCLUSIVE MODE')
-        cur.execute('LOCK TABLE sirasa.users, sirasa.shifts, sirasa.attendances IN SHARE MODE')
+        cur.execute('LOCK TABLE sirasa.users, sirasa.shifts, sirasa.attendances, sirasa.daily_shifts IN SHARE MODE')
         cur.execute('LOCK TABLE sirasa.staff_unavailability IN SHARE ROW EXCLUSIVE MODE')
 
 
@@ -31,12 +31,13 @@ def overlaps(conn, staff_id, start, end):
 
 
 def affected(conn, staff_id, start, end):
-    return _rows(conn, '''SELECT d.id,d.work_date,d.shift_id,d.duty_type,s.name AS shift_name,
-        s.start_time,s.end_time FROM sirasa.duty_assignments d
-        JOIN sirasa.shifts s ON s.id=d.shift_id
+    return _shift_rows(conn, '''SELECT d.id,d.work_date,d.shift_id,d.duty_type,s.name AS shift_name,
+        s.start_time,s.end_time::text AS end_time FROM sirasa.duty_assignments d
+        JOIN LATERAL sirasa.effective_shift_window_004b3(d.work_date, d.shift_id) s ON TRUE
         WHERE d.user_id=%s AND (d.status='TERJADWAL' OR EXISTS (
           SELECT 1 FROM sirasa.attendances a WHERE a.assignment_id=d.id AND a.checked_out_at IS NULL))
-        AND d.work_date+s.start_time < %s AND d.work_date+s.end_time > %s
+        AND (s.starts_at AT TIME ZONE 'Asia/Jakarta') < %s
+        AND (s.ends_at AT TIME ZONE 'Asia/Jakarta') > %s
         ORDER BY d.work_date,s.start_time,d.id''', (staff_id,end,start))
 
 

@@ -12,7 +12,7 @@ from typing import Iterable
 
 from .scheduling_rules import (
     SchedulingRuleError, ShiftWindow, validate_normal_shift, validate_shift_gap,
-    week_bounds,
+    week_bounds, shift_clock_key,
 )
 
 
@@ -66,7 +66,7 @@ class RankedShift:
 
 
 def _key(shift: DailyShift):
-    return (shift.work_date, shift.window.start_time, shift.window.end_time, shift.id)
+    return (shift.work_date, shift.window.start_time, shift_clock_key(shift.window.end_time, end=True), shift.id)
 
 
 def _snapshot(rows: Iterable[DailyShift]) -> tuple[DailyShift, ...]:

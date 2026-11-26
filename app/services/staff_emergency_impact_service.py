@@ -6,7 +6,7 @@ from ..repositories import scheduling_inputs_repo as inputs
 from ..repositories import scheduling_generator_repo as gen
 from ..utils.permissions import require_role
 from . import staff_availability_service as leave
-from .scheduling_rules import WIB
+from .scheduling_rules import WIB, ShiftWindow
 
 
 @dataclass(frozen=True)
@@ -45,8 +45,8 @@ class Impact:
 
 
 def _build(row, counts, now):
-    start = datetime.combine(row['work_date'], row['start_time'], WIB)
-    end = datetime.combine(row['work_date'], row['end_time'], WIB)
+    window = ShiftWindow(row['work_date'], row['start_time'], row['end_time'])
+    start, end = window.starts_at, window.ends_at
     phase = ('SEBELUM SHIFT' if now < start else
              'SHIFT BERLANGSUNG' if now < end else 'SHIFT BERAKHIR')
     attendance = ('BELUM CHECK-IN' if row['attendance_id'] is None else

@@ -1,6 +1,7 @@
 """Daily time edit: verify deployment, lock and update one stored row only."""
 from pathlib import Path
 from .shift_closure_repo import lock
+from ..services.scheduling_rules import shift_clock_sql
 
 # Minimum source checks, not proof that every running client was upgraded.
 READERS = {'loket_repo': 2, 'poli_repo': 1, 'checkout_repo': 1,
@@ -36,10 +37,10 @@ def date_has_tickets(conn, day):
 
 def update_time(conn, impact):
     with conn.cursor() as cur:
-        cur.execute('''UPDATE sirasa.daily_shifts SET start_time=%s,end_time=%s
+        cur.execute('''UPDATE sirasa.daily_shifts SET start_time=%s::time,end_time=%s::time
             WHERE id=%s AND work_date=%s AND shift_id=%s AND status='TERBUKA'
-            AND start_time=%s AND end_time=%s AND shift_index IS NOT DISTINCT FROM %s
-            RETURNING id''', (impact.new.start_time, impact.new.end_time, impact.daily_id,
-            impact.day, impact.shift_id, impact.old.start_time, impact.old.end_time, impact.index))
+            AND start_time=%s::time AND end_time=%s::time AND shift_index IS NOT DISTINCT FROM %s
+            RETURNING id''', (shift_clock_sql(impact.new.start_time), shift_clock_sql(impact.new.end_time, end=True), impact.daily_id,
+            impact.day, impact.shift_id, shift_clock_sql(impact.old.start_time), shift_clock_sql(impact.old.end_time, end=True), impact.index))
         if cur.fetchone() is None:
             raise ValueError('Jam atau identitas shift berubah. Periksa ulang.')

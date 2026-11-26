@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from . import staff_replacement_service as single
-from .scheduling_rules import week_bounds, validate_normal_change
+from .scheduling_rules import week_bounds, validate_normal_change, validate_shift_gap
 
 leave = single.leave
 
@@ -76,9 +76,14 @@ def _validate_actions(plan, actions):
     by_id = {a.assignment_id: a for a in actions}
     if len(by_id) != len(actions) or set(by_id) != {p.assignment_id for p in plan.assignments}:
         raise leave.AvailabilityError('Setiap penugasan wajib memiliki tepat satu tindakan.')
+    selected = defaultdict(list)
     for p in plan.assignments:
         action = by_id[p.assignment_id]
         single._validate_resolution(p, replacement_id=action.replacement_id, close=action.close)
+        if not action.close:
+            for prior in selected[action.replacement_id]:
+                validate_shift_gap(prior, p.slot.window)
+            selected[action.replacement_id].append(p.slot.window)
     return by_id
 
 

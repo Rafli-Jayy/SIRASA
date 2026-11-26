@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Mapping, Iterable
 
 from ..repositories import scheduling_generator_repo as repo
@@ -100,7 +100,8 @@ def _matching(positions, choices, workload):
 def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
                            existing: Iterable[ExistingDuty] = (),
                            doctor_room_eligibility: Mapping[int, Iterable[int]] | None = None,
-                           holidays: Iterable[date] = ()) -> SchedulePreview:
+                           holidays: Iterable[date] = (),
+                           stored_windows: Iterable[tuple[int, ShiftWindow]] = ()) -> SchedulePreview:
     """Pure preview. Optional verified room→staff mapping comes from the caller.
 
     Holiday dates, if supplied, are external scenario inputs only. All existing
@@ -110,13 +111,13 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise SchedulingRuleError('Waktu acuan wajib memiliki timezone.')
     now = now.astimezone(WIB)
-    closed = frozenset(holidays)
+    closed = frozenset(holidays) | frozenset(inputs.holidays)
     mapping = None if doctor_room_eligibility is None else {
         rid: frozenset(ids) for rid, ids in doctor_room_eligibility.items()}
     slots = sorted(inputs.slots, key=_key)
     if len({_key(s) for s in slots}) != len(slots):
         raise SchedulingRuleError('Slot preview ganda.')
-    existing = tuple(e for e in existing if inputs.begin <= e.window.work_date <= inputs.end)
+    existing = tuple(e for e in existing if inputs.begin - timedelta(days=2) <= e.window.work_date <= inputs.end + timedelta(days=2))
     if len({e.assignment_id for e in existing}) != len(existing):
         raise SchedulingRuleError('Penugasan existing ganda.')
     by_key = defaultdict(list)
@@ -127,18 +128,23 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
         by_key[e.key].append(e)
         by_day[e.window.work_date].append(e)
         staff_day[(e.window.work_date, e.user_id)].append(e)
-        workload[e.user_id] += _seconds(e.window)
+        if inputs.begin <= e.window.work_date <= inputs.end:
+            workload[e.user_id] += _seconds(e.window)
     # Gap is interpreted conservatively across distinct operating shift IDs on a day.
     # Multiple facilities in one shift ID share the same operational window.
     day_windows = defaultdict(dict)
     bad_days = defaultdict(list)
     def add_window(day, shift_id, w):
-        prev = day_windows[day].get(shift_id)
-        if prev is not None and prev != w:
-            bad_days[day].append('Master shift tidak konsisten untuk satu ID.')
-        day_windows[day][shift_id] = w
+        if any(sid == shift_id and prior != w for sid, prior in day_windows[day]):
+            bad_days[day].append('Jam shift tidak konsisten untuk satu ID.')
+        # Do not discard conflicting intervals: either can conflict with another day.
+        day_windows[day][(shift_id, w)] = w
+    for shift_id, window in stored_windows:
+        if inputs.begin - timedelta(days=2) <= window.work_date <= inputs.end + timedelta(days=2):
+            validate_normal_shift(window)
+            add_window(window.work_date, shift_id, window)
     for s in slots:
-        if s.needed > 0 and s.window is not None:
+        if s.day not in closed and s.needed > 0 and s.window is not None:
             try:
                 validate_normal_shift(s.window)
             except SchedulingRuleError:
@@ -150,13 +156,17 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
             validate_normal_shift(e.window)
         except SchedulingRuleError:
             bad_days[e.window.work_date].append('Ada penugasan lama di luar rentang normal.')
-    for day, windows in day_windows.items():
-        ordered = sorted(windows.values(), key=lambda w: w.starts_at)
-        for a, b in zip(ordered, ordered[1:]):
+    ordered = sorted((w for windows in day_windows.values() for w in windows.values()), key=lambda w: w.starts_at)
+    # Check all pairs: an enclosing long interval can overlap multiple later shifts.
+    for index, first in enumerate(ordered):
+        for second in ordered[index+1:]:
+            if second.starts_at - first.ends_at >= timedelta(minutes=30):
+                break
             try:
-                validate_shift_gap(a, b)
+                validate_shift_gap(first, second)
             except SchedulingRuleError as exc:
-                bad_days[day].append(str(exc))
+                for day in {first.work_date, second.work_date}:
+                    bad_days[day].append(str(exc))
     for (day, uid), duties in staff_day.items():
         if len(duties) > 1:
             bad_days[day].append('Ada petugas dengan beberapa penugasan existing; perlu review Admin.')
@@ -164,7 +174,8 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
     pending = defaultdict(list)
     known_keys = {_key(s) for s in slots}
     notes = []
-    if any(e.key not in known_keys for e in existing):
+    if any(e.key not in known_keys for e in existing
+           if inputs.begin <= e.window.work_date <= inputs.end):
         notes.append('Ada penugasan aktif di luar kebutuhan efektif; dipertahankan dan perlu ditinjau.')
     for s in slots:
         k = _key(s)
@@ -175,7 +186,7 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
         if s.day in closed or s.needed == 0:
             finish('REVIEW' if prior else 'TUTUP',
                    'Penugasan lama tetap ada; penutupan memerlukan tindakan Admin.' if prior
-                   else 'Hari libur skenario.' if s.day in closed else 'Kebutuhan nol.')
+                   else 'Hari libur.' if s.day in closed else 'Kebutuhan nol.')
             continue
         if s.day < now.date():
             finish('LEWAT', 'Tanggal lampau; tidak membentuk penugasan baru.')
@@ -239,12 +250,21 @@ def _doctor_mapping(conn, inputs):
     return None
 
 
+def read_neighbor_context(conn, begin, end):
+    """One transaction supplied by caller; include both boundary dates and snapshots."""
+    first, last = begin - timedelta(days=2), end + timedelta(days=2)
+    duties = tuple(_duty_from_row(row) for row in repo.existing_assignments(conn, first, last))
+    windows = tuple((row['shift_id'], ShiftWindow(row['work_date'], row['start_time'], row['end_time']))
+                    for row in repo.stored_windows(conn, first, last))
+    return duties, windows
+
+
 def _preview_on_connection(conn, session, week_day):
     # Reuses 01B authorization and repeatable-read/read-only transaction.
     inputs = _read_week_on_connection(conn, session, week_day)
     now = repo.database_now(conn)
-    duties = tuple(_duty_from_row(row) for row in repo.existing_assignments(conn, inputs.begin, inputs.end))
-    return build_schedule_preview(inputs, now=now, existing=duties,
+    duties, windows = read_neighbor_context(conn, inputs.begin, inputs.end)
+    return build_schedule_preview(inputs, now=now, existing=duties, stored_windows=windows,
                                   doctor_room_eligibility=_doctor_mapping(conn, inputs))
 
 

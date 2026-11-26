@@ -28,6 +28,13 @@ def scenario(db,monkeypatch):
     monkeypatch.setattr(a.calendar_repo,'read',lambda *x:(state['daily'],state['assignments']))
     monkeypatch.setattr(a.repo,'dependencies',lambda *x:state['dependencies'])
     monkeypatch.setattr(a.gen,'existing_assignments',lambda *x:state['existing'])
+    state['neighbor_windows']=[]
+    def stored(c,b,e):
+        return [dict(r) for r in [*state['daily'],*state['neighbor_windows']]
+                if r['status']=='TERBUKA' and b<=r['work_date']<=e]
+    monkeypatch.setattr(a.gen,'stored_windows',stored)
+    # This fixture represents the still-unmigrated DB: mismatched snapshots fail closed.
+    monkeypatch.setattr(a.compat.edit_repo,'database_ready',lambda c:False)
     def insert(c,p,d,s,index,actor):calls.append(('append',p,d,s.shift_id,index,actor));return 444
     monkeypatch.setattr(a.repo,'insert_daily',insert)
     return data,state,calls
@@ -190,3 +197,14 @@ def test_ui_day_returns_after_append(ui004,monkeypatch):
     monkeypatch.setattr(ui004.ScheduleCalendarController,'append',append)
     asyncio.run(ui004.ScheduleCalendarController(Parent()).day(DAY))
     assert pages[-1].cards[0][0]=='JADWAL BERHASIL DISIMPAN'
+
+
+
+def test_rev006_append_neighbor_boundary(scenario):
+    data,state,_=scenario
+    state['neighbor_windows']=[dict(work_date=DAY-timedelta(days=1),shift_id=9,
+        start_time=time(18),end_time='24:00',status='TERBUKA')]
+    data['masters'][0]=master(1,'Dini hari',time(0,29),time(6))
+    assert '30 menit' in candidate(1).reason
+    data['masters'][0]=master(1,'Dini hari',time(0,30),time(6))
+    assert candidate(1).reason==''

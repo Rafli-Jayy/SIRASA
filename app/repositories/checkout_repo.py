@@ -1,21 +1,26 @@
 """CHECKOUT-C-001: query kehadiran dan penguncian atomik; tanpa perubahan schema."""
 
+from .scheduling_inputs_repo import _decode_shift_ends
+
 
 def _rows(cur):
     keys = [c.name for c in cur.description]
-    return [dict(zip(keys, r)) for r in cur.fetchall()]
+    return _decode_shift_ends([dict(zip(keys, r)) for r in cur.fetchall()])
 
 
 def open_duties(conn, user_id, role):
     with conn.cursor() as cur:
         cur.execute("""
             SELECT da.id AS assignment_id, da.work_date, da.shift_id,
-                   sh.name AS shift_name, sh.end_time, da.counter_id, da.clinic_id,
+                   sh.name AS shift_name, sh.end_time::text AS end_time, da.counter_id, da.clinic_id,
                    a.id AS attendance_id, a.checked_in_at, a.checked_out_at,
+                   (da.work_date < (statement_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+                    AND (sh.ends_at <= statement_timestamp()
+                         OR sh.daily_status IS NOT DISTINCT FROM 'DITUTUP')) AS old_pending,
                    CASE WHEN da.duty_type='LOKET' THEN c.name ELSE cl.name END AS location
             FROM sirasa.duty_assignments da
             JOIN sirasa.attendances a ON a.assignment_id=da.id
-            JOIN sirasa.shifts sh ON sh.id=da.shift_id
+            JOIN LATERAL sirasa.effective_shift_window_004b3(da.work_date, da.shift_id) sh ON TRUE
             LEFT JOIN sirasa.counters c ON c.id=da.counter_id
             LEFT JOIN sirasa.clinics cl ON cl.id=da.clinic_id
             WHERE da.user_id=%s AND da.duty_type=%s AND da.status='TERJADWAL'

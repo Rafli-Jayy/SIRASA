@@ -1,4 +1,6 @@
 """Monitoring Admin read-only. Aturan antrean/capacity tetap milik service/DB asli."""
+from datetime import datetime, timedelta
+from .scheduling_rules import ShiftWindow, WIB
 from . import admin_service as admin
 from .loket_service import project_waiting
 from .voice_call_service import speaker_snapshot
@@ -12,12 +14,31 @@ ROLES=('LOKET','POLI','DOKTER')
 KINDS=('dashboard','loket','poli','attendance')
 
 
+def operational_day(connection, now):
+    """One service date; ambiguous overlapping dates are not merged."""
+    days = repo.active_service_dates(connection, now.date())
+    if len(days) > 1:
+        raise admin.AdminValidationError('Tanggal pelayanan aktif bertumpuk. Periksa jadwal lintas hari.')
+    return days[0] if days else now.date()
+
+
+def shift_bounds(row, now):
+    day = row.get('work_date', now.date())
+    window = ShiftWindow(day, row['start_time'], row['end_time'])
+    # repo.clock returns naive WIB; also support explicitly aware observations.
+    if now.utcoffset() is None:
+        return window.starts_at.replace(tzinfo=None), window.ends_at.replace(tzinfo=None)
+    return window.starts_at, window.ends_at
+
+
 def attendance_state(row, now):
     if row['assignment_status']!='TERJADWAL': return row['assignment_status']
     if row['check_out'] is not None: return 'CHECK-OUT'
     if not row['account_active'] or not row['shift_active'] or not row['location_active']: return 'NONAKTIF'
-    if now.time()<row['start_time']: return 'BELUM MULAI SHIFT'
-    if now.time()>=row['end_time']: return 'SHIFT BERAKHIR'
+    if row.get('daily_status')=='DITUTUP': return 'DITUTUP'
+    start,end=shift_bounds(row,now)
+    if now<start: return 'BELUM MULAI SHIFT'
+    if now>=end: return 'SHIFT BERAKHIR'
     if row['check_in'] is None: return 'BELUM CHECK-IN'
     return row['availability']
 
@@ -26,7 +47,8 @@ def summarize_attendance(rows, now):
     result=[]
     for row in rows:
         r=dict(row);r['state']=attendance_state(r,now)
-        r['in_shift']=r['start_time']<=now.time()<r['end_time']
+        start,end=shift_bounds(r,now)
+        r['in_shift']=start<=now<end and r.get('daily_status')!='DITUTUP'
         r['on_duty']=r['state'] in ('AKTIF','SIAP','BELUM_SIAP','ISTIRAHAT')
         result.append(r)
     return result
@@ -57,7 +79,7 @@ def snapshot(session, kind):
     with open_connection(load_settings()) as connection:
         readonly_snapshot(connection)
         admin._authorize(connection, session)
-        now=repo.clock(connection);day=now.date()
+        now=repo.clock(connection);day=operational_day(connection,now)
         rows=summarize_attendance(repo.attendance(connection,day),now)
         data=dict(now=now,day=day,attendance=rows)
         if kind=='dashboard': data['totals']=repo.totals(connection,day)

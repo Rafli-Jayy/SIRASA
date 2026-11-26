@@ -42,6 +42,8 @@ def check_out(session, assignment_id):
     except (TypeError, ValueError) as exc:
         raise CheckoutValidationError('ID penugasan tidak valid.') from exc
     with open_connection(load_settings()) as conn:
+        from ..repositories.operational_repo import lock
+        lock(conn)
         _account(conn, session.user_id, role)
         duty = repo.lock_assignment(conn, session.user_id, assignment_id, role)
         if duty is None:

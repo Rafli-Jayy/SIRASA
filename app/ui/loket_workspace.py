@@ -27,6 +27,7 @@ from ..realtime import ChangeSignal, listen_changes
 from .animations import Motion, FRAME_SECONDS, INTRO_SECONDS, LOGO_REVEAL_SECONDS, LOGO, number_art, reveal, WAVES
 
 from .ui_theme import STYLE, ActionButton
+from . import poli_motion as pm
 
 # Penanda struktur visual; bukan style terminal atau status bisnis.
 CARD, END_CARD, METRICS = 'card:start', 'card:end', 'card:metrics'
@@ -155,7 +156,7 @@ def info_rows(lines, width, *, deltas=None, effect='', effect_slot='', effect_te
     dashboard = any(s == CARD and t == "ANTREAN SELANJUTNYA" for s,t in lines)
     pair = dashboard and width >= 72
     shift_pair = width >= 72 and any(s == CARD and t == "IDENTITAS PETUGAS" for s,t in lines)
-    left_titles = ({"NOMOR AKTIF DI LOKET INI"} if pair else set()) | ({"IDENTITAS PETUGAS", "KEHADIRAN PETUGAS"} if shift_pair else set())
+    left_titles = ({"NOMOR AKTIF DI LOKET INI", pm.ACTIVE} if pair else set()) | ({"IDENTITAS PETUGAS", "KEHADIRAN PETUGAS"} if shift_pair else set())
     right_titles = ({"ANTREAN SELANJUTNYA"} if pair else set()) | ({"INFORMASI PENUGASAN", "PROGRES WAKTU SHIFT"} if shift_pair else set())
     # Pasangkan hanya jika card kanan memang tersedia.
     if not any(s == CARD and t == "PROGRES WAKTU SHIFT" for s,t in lines):
@@ -170,13 +171,13 @@ def info_rows(lines, width, *, deltas=None, effect='', effect_slot='', effect_te
                 end += 1
             group = lines[i+1:end]
             border = 'class:rule'
-            if effect == 'call' and text == 'NOMOR AKTIF DI LOKET INI':
+            if effect == 'call' and text in ('NOMOR AKTIF DI LOKET INI', pm.ACTIVE):
                 border = 'class:number'
-            elif effect == 'success' and text in ('PASIEN TERDAFTAR', 'TIKET TERBIT DI LOKET INI', 'INFORMASI PENUGASAN'):
+            elif effect == 'success' and text in ('PASIEN TERDAFTAR', 'TIKET TERBIT DI LOKET INI', 'INFORMASI PENUGASAN', pm.RECEIPT):
                 border = 'class:success'
             # Angka asli tetap tampil utuh. Glyph hanya duplikasi visual.
             is_ticket = text == 'TIKET TERBIT DI LOKET INI'
-            is_call = text == 'NOMOR AKTIF DI LOKET INI'
+            is_call = text in ('NOMOR AKTIF DI LOKET INI', pm.ACTIVE)
             is_done = text == 'PASIEN TERDAFTAR'
             is_next = text == 'ANTREAN SELANJUTNYA'
             card_width = (width-1)//2 if text in left_titles or text in right_titles else min(width, 54)
@@ -184,7 +185,7 @@ def info_rows(lines, width, *, deltas=None, effect='', effect_slot='', effect_te
                 border = 'class:number'
             if is_next and changed[1] and group and group[0][1].startswith('1.'):
                 group = [('class:number', group[0][1]), *group[1:]]
-            if style == CARD and tall and (is_ticket or is_call or is_done):
+            if style == CARD and tall and (is_ticket or is_call or is_done or text == pm.RECEIPT):
                 number = next((v for _, v in group if v.isascii() and v.isdigit()), '')
                 art = number_art(number)
                 if art and not is_done and max(map(len, art)) <= card_width-4:
@@ -198,12 +199,15 @@ def info_rows(lines, width, *, deltas=None, effect='', effect_slot='', effect_te
                 mark = (motion.idle_mark() if motion else '· · · · · · ·') if idle == 'empty' else (motion.ready_mark() if motion else '› · · · ·')
                 group = [(s, mark) if v == '— — —' else (s, v) for s, v in group]
                 group = [*group, ('class:muted', 'Menunggu pasien berikutnya' if idle == 'empty' else 'Pasien menunggu panggilan')]
+            if text in (pm.ACTIVE, pm.RECEIPT, pm.ABSENCE):
+                group = [pm.render_marker(s,v,motion) if s.startswith(pm.PREFIX) else (s,v) for s,v in group]
             has_voice = any(s.startswith('voice:') for s, _ in group)
             if has_voice:
                 def audio_line(s, v):
                     if not s.startswith('voice:'): return s, v
                     if v == 'Pengumuman sedang diputar':
-                        mark = WAVES[int(motion.clock()/FRAME_SECONDS)%len(WAVES)] if motion and motion.enabled else '───────'
+                        mark = (pm.glyph('voice',motion) if text == pm.ACTIVE else
+                                WAVES[int(motion.clock()/FRAME_SECONDS)%len(WAVES)] if motion and motion.enabled else '───────')
                     elif v in ('Menunggu giliran suara','Menyiapkan audio','Status audio belum pasti'):
                         mark = motion.idle_mark().replace(' ', '') if motion else '·······'
                     else:
@@ -269,7 +273,7 @@ def dashboard_signature(page):
             title = None
         elif title is not None:
             groups[title].append(text)
-    return (tuple(groups.get('NOMOR AKTIF DI LOKET INI', [])), tuple(groups.get('ANTREAN SELANJUTNYA', [])))
+    return (tuple(groups.get('NOMOR AKTIF DI LOKET INI', groups.get(pm.ACTIVE, []))), tuple(groups.get('ANTREAN SELANJUTNYA', [])))
 
 
 def metric_values(lines):
@@ -368,16 +372,17 @@ class MenuState:
 
 
 class Workspace:
-    def __init__(self, user: str, *, input=None, output=None, interval=1.0, motion_enabled=None):
+    def __init__(self, user: str, *, input=None, output=None, interval=1.0, motion_enabled=None, role_label="Loket"):
         self.user = user
+        self.role_label = role_label
         if motion_enabled is None:
             motion_enabled = os.getenv("SIRASA_NO_MOTION", "").strip().lower() not in ("1", "true", "yes")
         self.motion = Motion(enabled=motion_enabled)
-        self.location = 'LOKET'
+        self.location = role_label.upper()
         self.shift = ''
         self.interval = interval
         self._realtime = ChangeSignal()
-        self.title = 'Loket'
+        self.title = self.role_label
         self.footer = ''
         self.state = None
         self.future = None
@@ -494,9 +499,9 @@ class Workspace:
                 art = [('class:brand', 'S I R A S A'[:min(11, 2*self.motion.logo_count())])]
             rows = _card_rows('SELAMAT DATANG', [('', ''), *art, ('', ''),
                 ('class:muted', 'Sistem Informasi Pelayanan Rawat Jalan'),
-                ('class:title', 'Ruang Kerja Loket'), ('class:muted', self.user)], width, 'class:number')
+                ('class:title', f'Ruang Kerja {self.role_label}'), ('class:muted', self.user)], width, 'class:number')
         else:
-            rows = [[('class:muted', 'Menyiapkan ruang kerja Loket')]]
+            rows = [[('class:muted', f'Menyiapkan ruang kerja {self.role_label}')]]
         available = max(1, self.app.output.get_size().rows - 5)
         return flatten([[] for _ in range(max(0, (available-len(rows))//2))] + rows)
 
@@ -630,7 +635,7 @@ class Workspace:
         Tidak melakukan polling di form. Nilai dikembalikan untuk validasi service.
         """
         self.title = title
-        self.footer = 'Tab / Shift+Tab Pindah | Panah Pilih Poli | Enter Pilih | Esc Batal pengisian'
+        self.footer = ('Tab / Shift+Tab Pindah | Panah Pilih Poli | Enter Pilih | Esc Batal pengisian' if clinics else 'Tab / Shift+Tab Pindah | Enter Pilih | Esc Batal pengisian')
         self.mode = 'form'
         self.motion.announce('')
         self.motion.clear_metrics()
@@ -702,7 +707,7 @@ class Workspace:
                 if show_opening:
                     await self.opening()
                 self.mode = 'busy'
-                self.title = 'Loket'
+                self.title = self.role_label
                 self.body = self.menu_window
                 self.app.layout.focus(self.control)
                 self.app.invalidate()
@@ -722,7 +727,8 @@ class Workspace:
                                else int(self.motion.clock()/.25) if voice in _VOICE_TRANSIENT
                                else None) if self.motion.enabled else None
                 key = (self.motion.frame_key(self.mode, empty=idle=="empty", ready=idle=="ready"),
-                       self.motion.spinner() if self.processing else '', voice_frame)
+                       self.motion.spinner() if self.processing else '', voice_frame,
+                       pm.frame_key(self.state.page.lines,self.motion) if self.state and self.mode == 'menu' else ())
                 if key != previous:
                     self.app.invalidate()
                     previous = key

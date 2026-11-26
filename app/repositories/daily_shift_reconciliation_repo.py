@@ -1,5 +1,6 @@
 """01G2C: scoped snapshot and additive writes only."""
-from .scheduling_inputs_repo import _rows, begin_read_only, account_status
+from .scheduling_inputs_repo import _rows, _shift_rows, begin_read_only, account_status
+from ..services.scheduling_rules import shift_clock_sql
 from .scheduling_publication_repo import notify_admin
 
 
@@ -27,12 +28,12 @@ def snapshot(conn, begin, end):
         assignments=_rows(conn, '''SELECT id,user_id,work_date,shift_id,duty_type,status,
             counter_id,clinic_id,room_id,station_id,replaces_assignment_id
             FROM sirasa.duty_assignments WHERE work_date BETWEEN %s AND %s ORDER BY id''', (begin,end)),
-        masters=_rows(conn, '''SELECT DISTINCT s.id,s.name,s.start_time,s.end_time,s.is_active
+        masters=_shift_rows(conn, '''SELECT DISTINCT s.id,s.name,s.start_time,s.end_time::text AS end_time,s.is_active
             FROM sirasa.shifts s JOIN sirasa.duty_assignments a ON a.shift_id=s.id
             WHERE a.work_date BETWEEN %s AND %s ORDER BY s.id''', (begin,end)),
         periods=_rows(conn, '''SELECT id,week_start,week_end,status,published_from
             FROM sirasa.scheduling_periods WHERE week_start=%s ORDER BY id''', (begin,)),
-        daily=_rows(conn, '''SELECT id,period_id,shift_id,work_date,shift_index,start_time,end_time,status
+        daily=_shift_rows(conn, '''SELECT id,period_id,shift_id,work_date,shift_index,start_time,end_time::text AS end_time,status
             FROM sirasa.daily_shifts WHERE work_date BETWEEN %s AND %s ORDER BY id''', (begin,end)),
         overrides=_rows(conn, '''SELECT id,service_date AS work_date,shift_id,duty_type,
             counter_id,clinic_id,room_id,needed FROM sirasa.operational_day_overrides
@@ -53,8 +54,8 @@ def insert_daily(conn, period_id, row, actor):
     with conn.cursor() as cur:
         cur.execute('''INSERT INTO sirasa.daily_shifts
             (period_id,shift_id,work_date,start_time,end_time,created_by)
-            VALUES (%s,%s,%s,%s,%s,%s) RETURNING id''',
-            (period_id,row.shift_id,row.day,row.start,row.end,actor))
+            VALUES (%s,%s,%s,%s::time,%s::time,%s) RETURNING id''',
+            (period_id,row.shift_id,row.day,shift_clock_sql(row.start),shift_clock_sql(row.end, end=True),actor))
         return int(cur.fetchone()[0])
 
 

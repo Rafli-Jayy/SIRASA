@@ -130,11 +130,13 @@ def _prepare(conn, session, request):
     for d in request.days:
         if any(r['week_start']==week_bounds(d)[0] and r['status']!='DRAFT' for r in metadata):
             protected.setdefault(d,('Periode sudah terbit; gunakan pengelolaan jadwal.',))
+    from .scheduling_generator_service import read_neighbor_context
+    existing, windows = read_neighbor_context(conn,begin,end)
     plans=auto.build_preview(request.days,now=now,versions=effective,masters=masters,
         locations=inputs.locations(conn),room_clinics={r['id']:r['clinic_id'] for r in allocation_repo.rooms(conn)},
-        staff=inputs.active_staff(conn),periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=1),time.min)),
+        staff=inputs.active_staff(conn),periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=2),time.min)),
         eligibility=gen.doctor_room_eligibility(conn),protected=protected,
-        existing=tuple(map(auto._existing,gen.existing_assignments(conn,begin,end))))
+        existing=existing,stored_windows=windows)
     plans=tuple(replace(d,state='BELUM DIATUR') if d.day in missing and d.state=='TIDAK ADA SHIFT RUTIN' else d for d in plans)
     plans,legacy=reconcile_legacy(plans,weekly)
     return Plan(request,plans,legacy,tuple((r['week_start'],r['id'],r['status']) for r in metadata),tuple(sorted(allocation_repo.staff_names(conn).items())))

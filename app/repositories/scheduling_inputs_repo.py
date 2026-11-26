@@ -1,12 +1,30 @@
 """SCHED-INPUTS-01B: baca input jadwal, tanpa mutasi database."""
 from __future__ import annotations
 
+from ..services.scheduling_rules import parse_shift_clock
+
 
 def _rows(conn, sql, params=()):
     with conn.cursor() as cur:
         cur.execute(sql, params)
         names = [col.name for col in cur.description]
         return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
+def _decode_shift_ends(rows):
+    """Decode explicit end_time::text projections only; never coerce 24:00 to 00:00."""
+    for row in rows:
+        if 'end_time' in row:
+            row['end_time'] = parse_shift_clock(row['end_time'], end=True)
+    return rows
+
+
+def _shift_rows(conn, sql, params=()):
+    """Decode only explicit shift end-time text projections, not all SQL times."""
+    rows = _rows(conn, sql, params)
+    for row in rows:
+        row['end_time'] = parse_shift_clock(row['end_time'], end=True)
+    return rows
 
 
 def begin_read_only(conn):
@@ -43,8 +61,8 @@ def day_overrides(conn, begin, end):
 
 
 def shifts(conn):
-    return _rows(conn, """
-        SELECT id, name, start_time, end_time, is_active
+    return _shift_rows(conn, """
+        SELECT id, name, start_time, end_time::text AS end_time, is_active
         FROM sirasa.shifts ORDER BY id
     """)
 

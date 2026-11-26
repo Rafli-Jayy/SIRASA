@@ -107,14 +107,14 @@ def test_preview_only(tx):
 
 def test_atomic_save(tx):
     assert h.save(ADMIN,PLAN,confirmed=True)==7
-    assert tx==['begin','lock',('close',99),('close',100),'holiday','audit','notify','commit']
+    assert tx==['begin','lock','holiday',('close',99),('close',100),'audit','notify','commit']
 
 
-def test_insert_failure_rolls_back_closures(tx,monkeypatch):
+def test_insert_failure_prevents_closures(tx,monkeypatch):
     def fail(*a):raise RuntimeError('insert gagal')
     monkeypatch.setattr(h.repo,'insert',fail)
     with pytest.raises(RuntimeError):h.save(ADMIN,PLAN,confirmed=True)
-    assert tx==['begin','lock',('close',99),('close',100),'rollback']
+    assert tx==['begin','lock','rollback']
 
 
 def test_stale_plan(tx,monkeypatch):

@@ -4,7 +4,7 @@ from datetime import date, datetime, time
 from ..repositories import holiday_repo as repo
 from ..repositories import routine_policy_repo as policies
 from . import shift_closure_service as single
-from .scheduling_rules import WIB, HOLIDAY_LEAD
+from .scheduling_rules import WIB, HOLIDAY_LEAD, EDIT_LEAD
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class HolidayPlan:
         return sum(len(p.assignment_ids) for p in self.closures)
 
 
-def deadline(day, now, shifts, fallback_starts=()):
+def deadline(day, now, shifts, fallback_starts=(), *, force=False):
     if type(day) is not date or not isinstance(now,datetime) or now.utcoffset() is None:
         raise single.ClosureError('Tanggal atau jam database tidak valid.')
     now=now.astimezone(WIB)
@@ -49,12 +49,12 @@ def deadline(day, now, shifts, fallback_starts=()):
         # No opening is known. Conservative fallback: before midnight of target date.
         starts=[time.min]
     cutoff=datetime.combine(day,min(starts),WIB)-HOLIDAY_LEAD
-    if now>cutoff:
-        raise single.ClosureError('Batas konfirmasi libur H-1 jam telah lewat.')
+    if (now>=cutoff+HOLIDAY_LEAD if force else now>cutoff):
+        raise single.ClosureError('Batas konfirmasi libur H-1 jam telah lewat atau pembukaan sudah tiba.')
     return cutoff
 
 
-def _prepare(conn, session, day, reason):
+def _prepare(conn, session, day, reason, *, force=False):
     single.management._authorized(conn,session)
     if type(day) is not date:
         raise single.ClosureError('Tanggal tidak valid.')
@@ -85,8 +85,8 @@ def _prepare(conn, session, day, reason):
                 if m is None:
                     raise single.ClosureError('Master kebutuhan lama tidak ditemukan.')
                 starts.append(m['start_time'])
-    cutoff=deadline(day,now,shifts,starts)
-    plans=tuple(single._prepare(conn,session,day,s.daily_id,reason,holiday_deadline=cutoff) for s in opened)
+    cutoff=deadline(day,now,shifts,starts,force=True) if force else deadline(day,now,shifts,starts)
+    plans=tuple(single._prepare(conn,session,day,s.daily_id,reason,holiday_deadline=cutoff+HOLIDAY_LEAD if force else cutoff) for s in opened)
     if tuple(p.shift for p in plans)!=opened:
         raise single.ClosureError('Jadwal berubah ketika diperiksa.')
     return HolidayPlan(day,reason.strip(),cutoff,shifts,plans)
@@ -108,11 +108,62 @@ def save(session,expected,*,confirmed=False):
         fresh=_prepare(conn,session,expected.day,expected.reason)
         if fresh!=expected:
             raise single.ClosureError('Dampak hari libur berubah. Periksa ulang.')
+        # SQL records the same opening cutoff before closures. Deferred guard
+        # rejects a partially closed day at transaction completion.
+        hid=repo.insert(conn,fresh.day,fresh.reason,session.user_id)
         for plan in fresh.closures:
             single.write_plan(conn,session.user_id,plan)
-        hid=repo.insert(conn,fresh.day,fresh.reason,session.user_id)
         single.management.repo.audit(conn,session.user_id,'CREATE','operational_holidays',hid,fresh.reason)
         if single.gen.database_now(conn).astimezone(WIB)>fresh.deadline:
             raise single.ClosureError('Batas konfirmasi libur H-1 jam telah lewat.')
+        single.management.pub.notify_admin(conn)
+    return hid
+
+
+@dataclass(frozen=True)
+class CancelPlan:
+    day: date
+    holiday_id: int
+    original_reason: str
+    created_at: datetime
+    reason: str
+    deadline: datetime
+
+
+def _prepare_cancel(conn, session, day, reason, *, force=False):
+    single.management._authorized(conn,session)
+    if type(day) is not date or not isinstance(reason,str) or not reason.isprintable() or not 3<=len(reason.strip())<=150:
+        raise single.ClosureError('Tanggal/alasan pembatalan tidak valid.')
+    row=repo.cancel_context(conn,day)
+    if row is None:raise single.ClosureError('Hari libur aktif tidak ditemukan.')
+    if row['clear'] is not True:
+        raise single.ClosureError('Ada riwayat jadwal atau periode terbit; perlu penyusunan ulang terpisah, tidak dibuka otomatis.')
+    now=single.gen.database_now(conn).astimezone(WIB)
+    if day<now.date() or (day==now.date() and row['opening'] is None):
+        raise single.ClosureError('Tanggal lampau atau tanpa acuan pembukaan hari ini.')
+    cutoff=datetime.combine(day,row['opening'] or time.min,WIB)-EDIT_LEAD
+    if (now>=cutoff+EDIT_LEAD if force else now>cutoff):
+        raise single.ClosureError('Batas pembatalan normal H-3 jam telah lewat. Perlu penanganan darurat terpisah.')
+    return CancelPlan(day,row['id'],row['reason'],row['created_at'],reason.strip(),cutoff)
+
+
+def preview_cancel(session,day,reason):
+    single.require_role(session,'ADMIN')
+    with single.management._connect() as conn:
+        single.inputs.begin_read_only(conn)
+        return _prepare_cancel(conn,session,day,reason)
+
+
+def save_cancel(session,expected,*,confirmed=False):
+    single.management._require_confirmed(session,confirmed)
+    if not isinstance(expected,CancelPlan):raise single.ClosureError('Rancangan pembatalan tidak valid.')
+    with single.management._connect() as conn:
+        single.repo.lock(conn)
+        fresh=_prepare_cancel(conn,session,expected.day,expected.reason)
+        if fresh!=expected:raise single.ClosureError('Dampak pembatalan berubah. Periksa ulang.')
+        hid=repo.cancel(conn,fresh.holiday_id,fresh.day,session.user_id,fresh.reason)
+        single.management.repo.audit(conn,session.user_id,'UPDATE','operational_holidays',hid,'Pembatalan libur: '+fresh.reason)
+        if single.gen.database_now(conn).astimezone(WIB)>fresh.deadline:
+            raise single.ClosureError('Batas pembatalan normal H-3 jam telah lewat.')
         single.management.pub.notify_admin(conn)
     return hid
