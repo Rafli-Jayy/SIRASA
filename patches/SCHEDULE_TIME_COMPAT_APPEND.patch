@@ -1,0 +1,19 @@
+--- a/app/services/shift_append_service.py
++++ b/app/services/shift_append_service.py
+@@ -18,6 +18,7 @@
+ from . import routine_publish_service as flow
+ from . import schedule_calendar_service as calendar
+ from . import scheduling_management_service as management
++from . import snapshot_reader_compat as compat
+ from .routine_schedule_service import RoutineShift
+ from .scheduling_rules import WIB, ShiftWindow, week_bounds, validate_normal_change, validate_shift_gap
+ 
+@@ -87,7 +88,7 @@
+     master_map={m['id']:m for m in masters}
+     for s in shifts:
+         m=master_map.get(s.shift_id)
+-        if not m or (s.start,s.end)!=(m['start_time'],m['end_time']):
++        if not compat.matches_master(s,m) and not compat.verified_snapshot(conn,s,m):
+             raise AppendError('Jam harian berbeda dari jam kerja yang digunakan sistem pelayanan. Perlu integrasi sebelum ditambah.')
+     dependencies={r['shift_id'] for r in repo.dependencies(conn,day)}
+     # Unknown legacy overrides/sessions can represent a closed facility or an

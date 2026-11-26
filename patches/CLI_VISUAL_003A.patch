@@ -1,0 +1,268 @@
+diff --git a/app/services/routine_policy_service.py b/app/services/routine_policy_service.py
+index 4a9c9a0..5c92ef6 100644
+--- a/app/services/routine_policy_service.py
++++ b/app/services/routine_policy_service.py
+@@ -51,7 +51,9 @@ def snapshot(session):
+         versions = repo.versions(conn)
+         current = next((v for v in versions if v['effective_from'] <= today), None)
+         upcoming = next((v for v in reversed(versions) if v['effective_from'] > today), None)
+-        return {'today': today, 'masters': available_masters(inputs.shifts(conn)),
++        all_masters = tuple(inputs.shifts(conn))
++        return {'today': today, 'masters': available_masters(all_masters),
++                'all_masters': all_masters,
+                 'versions': versions, 'current': current, 'upcoming': upcoming}
+ 
+ 
+diff --git a/app/ui/admin_routine_policy_002b.py b/app/ui/admin_routine_policy_002b.py
+index 6f2cd86..dffe00e 100644
+--- a/app/ui/admin_routine_policy_002b.py
++++ b/app/ui/admin_routine_policy_002b.py
+@@ -92,7 +92,11 @@ class RoutinePolicyController:
+ 
+     async def prepare(self, data, *, batch=(), previous=None, breadcrumb=BREAD, embedded=False):
+         from .admin_weekly_grid import weekly_grid
+-        masters=data['masters']
++        usable=data['masters']
++        usable_ids={r['id'] for r in usable}
++        # Preserve the usable order; show excluded masters afterwards, read-only.
++        masters=(*usable, *(r for r in data.get('all_masters', usable)
++                            if r['id'] not in usable_ids))
+         if not masters:
+             await self.message('MASTER SHIFT','Belum ada pilihan jam shift aktif.',error=True)
+             return None
+@@ -108,7 +112,7 @@ class RoutinePolicyController:
+         for row in rows:selection[row.weekday].add(row.shift_id)
+         unavailable=set().union(*selection.values())-{r['id'] for r in masters}
+         if unavailable:
+-            await self.message('PENGATURAN MINGGUAN','Pengaturan lama memakai pilihan jam yang tidak aktif. Perlu pemeriksaan template sebelum mengedit.',error=True)
++            await self.message('PENGATURAN MINGGUAN','Pengaturan lama merujuk master yang tidak ditemukan. Periksa data master sebelum mengedit.',error=True)
+             return None
+         effective=max(earliest,previous.effective_from) if previous else earliest
+         notice=''
+diff --git a/app/ui/admin_weekly_grid.py b/app/ui/admin_weekly_grid.py
+index a69ed63..f4ad143 100644
+--- a/app/ui/admin_weekly_grid.py
++++ b/app/ui/admin_weekly_grid.py
+@@ -6,11 +6,13 @@ import asyncio
+ from prompt_toolkit.key_binding import KeyBindings
+ from prompt_toolkit.layout import HSplit, VSplit, Window, Dimension, ScrollablePane, DynamicContainer
+ from prompt_toolkit.layout.controls import FormattedTextControl
+-from prompt_toolkit.layout.containers import HorizontalAlign
++from prompt_toolkit.layout.containers import HorizontalAlign, ConditionalContainer
++from prompt_toolkit.filters import Condition
+ from prompt_toolkit.widgets import Frame, TextArea, Button
+ from prompt_toolkit.utils import get_cwidth
+ from .admin_schedule_layout import CONTENT_WIDTH
+-from ..services.routine_schedule_service import DAYS, build_routine
++from ..services.routine_schedule_service import DAYS, build_routine, available_masters
++from ..services.scheduling_rules import ShiftWindow, validate_normal_shift, SchedulingRuleError
+ 
+ 
+ @dataclass
+@@ -25,14 +27,29 @@ class WeeklyDraft:
+         self.ids = tuple(r['id'] for r in self.masters)
+         if not self.ids:
+             raise ValueError('Belum ada pilihan jam shift aktif.')
+-        # Initial focus only; batch never silently changes the weekly policy.
+-        self.row = next((i for i, sid in enumerate(self.ids) if sid in self.batch), 0)
++        self.usable_ids = {r['id'] for r in available_masters(self.masters)}
++        # Initial focus only; prefer an available shift, even if the first row is blocked.
++        first = next((i for i, sid in enumerate(self.ids) if sid in self.usable_ids), 0)
++        self.row = next((i for i, sid in enumerate(self.ids)
++                         if sid in self.batch and sid in self.usable_ids), first)
+         self.col = 0
+ 
+     @property
+     def active(self):
+         return self.masters[self.row]
+ 
++    def blocked_reason(self, row=None):
++        master = self.masters[self.row if row is None else row]
++        if master['id'] in self.usable_ids:
++            return ''
++        if master['is_active'] is not True:
++            return 'Master nonaktif.'
++        try:
++            validate_normal_shift(ShiftWindow(date(2000, 1, 3), master['start_time'], master['end_time']))
++        except SchedulingRuleError as exc:
++            return str(exc)
++        return 'Master belum dapat digunakan.'
++
+     def move(self, dr=0, dc=0):
+         self.row = max(0, min(len(self.ids)-1, self.row + dr))
+         self.col = max(0, min(6, self.col + dc))
+@@ -42,18 +59,24 @@ class WeeklyDraft:
+         sid = self.ids[self.row]
+         if sid in chosen:
+             chosen.remove(sid)
+-        else:
++        elif sid in self.usable_ids:
+             chosen.add(sid)
++        else:
++            return False
++        return True
+ 
+     def apply(self, days):
+         """Replace the selected shift's weekdays, leaving all other shifts intact."""
+         days = set(days)
+         sid = self.ids[self.row]
++        if days and sid not in self.usable_ids:
++            return False
+         for day, chosen in self.selection.items():
+             if day in days:
+                 chosen.add(sid)
+             else:
+                 chosen.discard(sid)
++        return True
+ 
+     def validate(self, effective, earliest):
+         try:
+@@ -84,11 +107,15 @@ def hours(master):
+             + (' (+1)' if master['end_time'] < master['start_time'] else ''))
+ 
+ 
++def cell_width(width):
++    return 5 if width >= 64 else 4
++
++
+ def viewport(draft, width, max_rows):
+-    # Seven weekday columns on normal terminals. Extremely narrow terminals
+-    # can page days, following the selected cell without losing selections.
+-    count = max(1, min(7, (width-5)//4))
+-    label = width-count*4
++    # Seven fixed weekday columns when space permits; focus-following fallback.
++    cell = cell_width(width)
++    count = max(1, min(7, (width-5)//cell))
++    label = width-count*cell
+     day_start = min(max(0, draft.col-count+1), 7-count)
+     size = max(1, min(len(draft.ids), max_rows))
+     row_start = min((draft.row//size)*size, len(draft.ids)-size)
+@@ -97,26 +124,29 @@ def viewport(draft, width, max_rows):
+ 
+ def grid_fragments(draft, width, focused=True, max_rows=8):
+     label, days, rows = viewport(draft, width, max_rows)
+-    fragments = [('class:muted',fit('Shift / Jam' if label>=23 else 'Shift',label))]
++    cell = cell_width(width)
++    # Fixed name and time origins; an overnight time never pushes day columns.
++    split = label >= 29
++    name_width = label-17 if split else label
++    header = fit('Shift', name_width) + (fit('Jam', 17) if split else '')
++    fragments = [('class:muted', header)]
+     for c in days:
+-        fragments.append(('class:muted',fit(DAYS[c][:3],4)))
++        fragments.append(('class:muted', ' '+fit(DAYS[c][:3],cell-1)))
+     for r in rows:
+         master = draft.masters[r]
++        blocked = master['id'] not in draft.usable_ids
+         fragments.append(('', '\n'))
+-        tone = 'class:number' if r == draft.row else ''
+-        time_label = hours(master)
+-        if label >= 23:
+-            text = fit(master['name'], label-get_cwidth(time_label)-1)+time_label+' '
+-        else:
+-            text = fit(master['name'], label)
++        tone = 'class:muted' if blocked else 'class:number' if r == draft.row else ''
++        text = fit(master['name'], name_width) + (fit(hours(master),16)+' ' if split else '')
+         fragments.append((tone, text))
+         for c in days:
+             active = focused and r == draft.row and c == draft.col
+             checked = draft.ids[r] in draft.selection[c+1]
+             if active:
+                 fragments.append(('[SetCursorPosition]', ''))
+-            fragments.append(('class:selected' if active else 'class:success' if checked else '',
+-                              ('❯' if active else ' ')+('[x]' if checked else '[ ]')))
++            mark = ('[!]' if checked else ' — ') if blocked else ('[x]' if checked else '[ ]')
++            style = 'class:selected' if active else 'class:warning' if blocked and checked else 'class:muted' if blocked else 'class:success' if checked else ''
++            fragments.append((style, ('❯' if active else ' ')+mark+' '*(cell-4)))
+     return fragments
+ 
+ 
+@@ -133,7 +163,13 @@ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+     kb = KeyBindings()
+ 
+     def width():
+-        return max(12, min(CONTENT_WIDTH, 76, view.app.output.get_size().columns-4))
++        return max(12, min(CONTENT_WIDTH, 72, view.app.output.get_size().columns-4))
++
++    def margin():
++        return 1 if width() >= 60 else 0
++
++    def grid_width():
++        return width()-2-2*margin()
+ 
+     def max_rows():
+         return max(1, min(8, view.app.output.get_size().rows-19))
+@@ -142,7 +178,7 @@ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+         return Window(FormattedTextControl(lambda:[('class:'+style, text() if callable(text) else text)]),
+                       wrap_lines=True, dont_extend_height=True)
+ 
+-    control = FormattedTextControl(lambda: grid_fragments(draft, width()-2,
++    control = FormattedTextControl(lambda: grid_fragments(draft, grid_width(),
+         view.app.layout.has_focus(control), max_rows()), focusable=True, show_cursor=False, key_bindings=kb)
+     @kb.add('up')
+     def up(event): draft.move(dr=-1)
+@@ -158,11 +194,14 @@ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+     def pagedown(event): draft.move(dr=max_rows())
+     @kb.add('enter')
+     @kb.add(' ')
+-    def toggle(event): draft.toggle()
++    def toggle(event):
++        draft.toggle()
++        error[0] = ""
+ 
+     field = TextArea(text=draft.effective,multiline=False,height=1,style='class:field',prompt='  > ')
+     def apply(days):
+         draft.apply(days)
++        error[0] = ""
+         view.app.layout.focus(control)
+ 
+     def submit():
+@@ -175,7 +214,7 @@ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+             view.finish(result)
+ 
+     def active_info():
+-        _, days, rows = viewport(draft,width()-2,max_rows())
++        _, days, rows = viewport(draft,grid_width(),max_rows())
+         scope = f' · baris {rows.start+1}–{rows.stop}/{len(draft.ids)}' if len(rows)<len(draft.ids) else ''
+         if len(days)<7:
+             scope += f' · {DAYS[days.start]}–{DAYS[days.stop-1]}'
+@@ -187,18 +226,33 @@ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+     wide_bulk = VSplit(bulk,padding=1,align=HorizontalAlign.CENTER)
+     narrow_bulk = HSplit(bulk)
+     bulk_actions=DynamicContainer(lambda:wide_bulk if width()>=54 else narrow_bulk)
+-    items = [line('Panah: pilih sel · Enter/Spasi: centang · PgUp/PgDn: gulir'),
++    def master_summary():
++        blocked = len(draft.ids)-len(draft.usable_ids)
++        return f'{len(draft.ids)} master · {len(draft.usable_ids)} dapat dipilih' + (' · — tidak tersedia' if blocked else '')
++
++    def active_reason():
++        reason = draft.blocked_reason()
++        if reason and any(draft.active['id'] in ids for ids in draft.selection.values()):
++            return reason + ' Hapus centang lama [!] sebelum menyimpan.'
++        return reason
++
++    items = [line(master_summary),
+              Window(control,height=lambda:Dimension.exact(1+min(max_rows(),len(draft.ids))),
+                     wrap_lines=False,always_hide_cursor=True),
+              line(active_info,'number'),
+-             line('Terapkan shift yang disorot:'),bulk_actions,
+-             line(f'Mulai berlaku (YYYY-MM-DD, paling awal {earliest})'),field,
+-             line('Tidak mengubah jadwal yang sudah tersimpan.'),
++             ConditionalContainer(line(active_reason,'warning'),filter=Condition(lambda:bool(draft.blocked_reason()))),
++             line('Terapkan shift terpilih:'),bulk_actions,
++             line(f'Mulai berlaku (min. {earliest})'),field,
++             line('Jadwal tersimpan tidak berubah.'),
+              line(lambda: f'{sum(bool(s) for s in draft.selection.values())} hari · {sum(map(len,draft.selection.values()))} shift per minggu'),
+-             line(lambda:error[0],'error'),
++             ConditionalContainer(line(lambda:error[0],'error'),filter=Condition(lambda:bool(error[0]))),
+              Button(submit_label,handler=submit,width=max(22,get_cwidth(submit_label)+4)),
+              Button('Batal',handler=lambda:view.finish(None),width=22)]
+-    pane=ScrollablePane(HSplit(items),width=lambda:Dimension.exact(width()-2),
++    # One brief instruction; the workspace footer handles form navigation.
++    items.insert(1,line('Panah: pilih · Enter/Spasi: centang · PgUp/PgDn: gulir'))
++    content=VSplit([Window(width=lambda:Dimension.exact(margin())), HSplit(items),
++                    Window(width=lambda:Dimension.exact(margin()))])
++    pane=ScrollablePane(content,width=lambda:Dimension.exact(width()-2),
+                         show_scrollbar=False,display_arrows=False)
+     frame=Frame(pane,width=lambda:Dimension.exact(width()))
+     def height():

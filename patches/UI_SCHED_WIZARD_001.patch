@@ -1,0 +1,56 @@
+diff --git a/app/ui/admin_scheduling_01d2.py b/app/ui/admin_scheduling_01d2.py
+--- a/app/ui/admin_scheduling_01d2.py
++++ b/app/ui/admin_scheduling_01d2.py
+@@ -46,14 +46,15 @@
+ 
+     async def choose(self):
+         while True:
+-            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('01E3 · KONFIGURASI PENJADWALAN',[
+-                'Kelola shift dan kebutuhan mingguan mendatang.', 'Preview bukan jadwal terbit. Publikasi penugasan Loket/Poli/Dokter.'])],
+-                choices=[('shifts','01  Master Shift'),('patterns','02  Kebutuhan Operasional'),('preview','03  Preview & Publikasi Terbatas'),('availability','04  Ketersediaan Petugas'),('monitor','05  Monitoring Jadwal'),BACK],breadcrumb=BREAD))
++            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('MULAI DARI TUJUAN',[
++                'Buat jadwal: pilih tanggal, shift, fasilitas, preview lalu simpan.', 'Kelola jadwal: lihat penugasan yang sudah ada.'])],
++                choices=[('wizard','01  Buat jadwal'),('monitor','02  Kelola jadwal'),('availability','03  Ketersediaan petugas'),('settings','04  Pengaturan penjadwalan'),BACK],breadcrumb=BREAD))
+             if action in (None,'back'): return
+             try:
+-                if action=='shifts': await self.shifts()
+-                elif action=='patterns': await self.patterns()
+-                elif action=='preview': await self.preview()
++                if action=='wizard':
++                    from .admin_scheduling_wizard_001 import WizardController
++                    await WizardController(self).choose()
++                elif action=='settings': await self.settings()
+                 elif action=='availability':
+                     from .admin_staff_availability_01f1 import StaffAvailabilityController
+                     await StaffAvailabilityController(self.parent).choose()
+@@ -62,6 +63,14 @@
+                     await DailyScheduleController(self).choose()
+             except ERRORS+(ValueError,) as exc:
+                 await self.parent.message('PENJADWALAN',error_message(exc),error=True)
++
++    async def settings(self):
++        while True:
++            action=await self.view.menu(Page('PENGATURAN PENJADWALAN',choices=[('shifts','Master Shift'),('patterns','Kebutuhan Operasional'),('preview','Preview & Publikasi Mingguan (lama)'),BACK],breadcrumb=BREAD))
++            if action in (None,'back'): return
++            if action=='shifts': await self.shifts()
++            elif action=='patterns': await self.patterns()
++            elif action=='preview': await self.preview()
+ 
+     async def confirm(self,title,lines):
+         return await self.view.menu(Page(title,cards=[('PERIKSA PERUBAHAN',lines)],choices=[BACK,('confirm','Ya, lanjutkan')],breadcrumb=BREAD))=='confirm'
+diff --git a/app/services/scheduling_publication_service.py b/app/services/scheduling_publication_service.py
+--- a/app/services/scheduling_publication_service.py
++++ b/app/services/scheduling_publication_service.py
+@@ -71,6 +71,12 @@
+                                     doctor_room_eligibility=mapping)
+     if actual != expected:
+         raise PublicationError('Data/waktu penjadwalan berubah. Buat dan konfirmasi preview baru.')
++    return _write_validated_preview(conn, session, actual, mapping)
++
++
++def _write_validated_preview(conn, session, actual, mapping):
++    """Internal writer: caller must own locks and revalidate the confirmed plan."""
++    require_role(session, 'ADMIN')
+     _require_publishable(actual)
+     created = []
+     windows = []

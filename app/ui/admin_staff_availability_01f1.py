@@ -93,7 +93,7 @@ class StaffAvailabilityController:
                  f'Penugasan #{plan.assignment_id} · {plan.leave.start} s.d. {plan.leave.end} WIB',
                  f'Alasan: {reason}']
         if emergency_plan is not None:
-            details.append('DARURAT HARI INI · H-1/H-8 dikecualikan; wajib sebelum shift.')
+            details.append('DARURAT HARI INI · H-1/3 jam sebelum shift dikecualikan; wajib sebelum shift.')
         choices=[BACK]
         if plan.candidates:
             best=plan.candidates[0]

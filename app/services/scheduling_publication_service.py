@@ -31,7 +31,7 @@ class PublicationResult:
 def publication_blockers(preview: SchedulePreview) -> tuple[str, ...]:
     """Tidak menyimpan sebagian slot kurang/bermasalah secara diam-diam."""
     reasons = []
-    allowed = {'USULAN', 'TERPENUHI_EXISTING', 'TUTUP', 'LEWAT', 'LEWAT_H8'}
+    allowed = {'USULAN', 'TERPENUHI_EXISTING', 'TUTUP', 'LEWAT', 'LEWAT_H3'}
     if not any(p.proposed_ids and p.state == 'USULAN' for p in preview.slots):
         reasons.append('Tidak ada usulan penugasan baru yang dapat disimpan.')
     if any('di luar kebutuhan efektif' in note for note in preview.notes):
@@ -71,6 +71,12 @@ def _publish_on_connection(conn, session, expected):
                                     doctor_room_eligibility=mapping)
     if actual != expected:
         raise PublicationError('Data/waktu penjadwalan berubah. Buat dan konfirmasi preview baru.')
+    return _write_validated_preview(conn, session, actual, mapping)
+
+
+def _write_validated_preview(conn, session, actual, mapping):
+    """Internal writer: caller must own locks and revalidate the confirmed plan."""
+    require_role(session, 'ADMIN')
     _require_publishable(actual)
     created = []
     windows = []

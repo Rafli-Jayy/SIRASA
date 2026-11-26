@@ -86,9 +86,9 @@ def test_overlap(db):
     db['overlap']=[1]
     with pytest.raises(s.leave.AvailabilityError,match='bertumpang'):preview()
 
-def test_h8(db):
+def test_previous_evening_allowed(db):
     db['now']=datetime(2026,12,6,23,1,tzinfo=WIB)
-    with pytest.raises(SchedulingRuleError,match='H-8'):preview()
+    assert preview().candidates
 
 def test_h1(db):
     db['now']=START.replace(tzinfo=WIB)

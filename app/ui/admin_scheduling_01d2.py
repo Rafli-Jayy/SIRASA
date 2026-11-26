@@ -2,7 +2,8 @@
 from __future__ import annotations
 import asyncio
 from datetime import date, time, timedelta
-from .admin_workspace import Page, Field
+from .admin_workspace import Field
+from .admin_schedule_layout import schedule_page as Page
 from .admin_controller import ERRORS, error_message
 from ..services import scheduling_management_service as management
 from ..services import scheduling_generator_service as generator
@@ -46,22 +47,43 @@ class SchedulingController:
 
     async def choose(self):
         while True:
-            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('01E3 · KONFIGURASI PENJADWALAN',[
-                'Kelola shift dan kebutuhan mingguan mendatang.', 'Preview bukan jadwal terbit. Publikasi penugasan Loket/Poli/Dokter.'])],
-                choices=[('shifts','01  Master Shift'),('patterns','02  Kebutuhan Operasional'),('preview','03  Preview & Publikasi Terbatas'),('availability','04  Ketersediaan Petugas'),('monitor','05  Monitoring Jadwal'),BACK],breadcrumb=BREAD))
+            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('PILIH PEKERJAAN',[
+                'Buat Jadwal Pelayanan: pilih waktu, periksa rancangan, lalu simpan penugasan.', 'Lihat & Ubah Jadwal: periksa tanggal dan shift.', 'Pengaturan Hari & Jam Buka: atur acuan rutin, atau tentukan langsung saat membuat jadwal.'])],
+                choices=[('wizard','01  Buat Jadwal Pelayanan'),('monitor','02  Lihat & Ubah Jadwal'),('availability','03  Izin & Penggantian Petugas'),('settings','04  Pengaturan Hari & Jam Buka'),BACK],breadcrumb=BREAD))
             if action in (None,'back'): return
             try:
-                if action=='shifts': await self.shifts()
-                elif action=='patterns': await self.patterns()
-                elif action=='preview': await self.preview()
+                if action=='wizard':
+                    from .admin_schedule_flow_004 import ScheduleFlowController
+                    await ScheduleFlowController(self).choose()
+                elif action=='settings': await self.settings()
                 elif action=='availability':
                     from .admin_staff_availability_01f1 import StaffAvailabilityController
                     await StaffAvailabilityController(self.parent).choose()
                 elif action=='monitor':
-                    from .admin_scheduling_monitor_01g1 import DailyScheduleController
-                    await DailyScheduleController(self).choose()
+                    from .admin_schedule_flow_004 import ScheduleCalendarController
+                    await ScheduleCalendarController(self).choose()
             except ERRORS+(ValueError,) as exc:
                 await self.parent.message('PENJADWALAN',error_message(exc),error=True)
+
+    async def settings(self):
+        while True:
+            action=await self.view.menu(Page('PENGATURAN JAM PELAYANAN',cards=[('PENGATURAN AWAL',['Atur hari & shift rutin untuk penjadwalan otomatis.','Master Shift menyimpan template jam.','Menu lama tersedia untuk data historis dan konflik pola lama.'])],choices=[('routine','01  Atur & Lihat Hari / Shift Rutin'),('shifts','02  Kelola Master Shift'),('legacy','03  Pengaturan Penugasan Lama'),BACK],breadcrumb=BREAD))
+            if action in (None,'back'): return
+            if action=='routine':
+                from .admin_routine_policy_002b import RoutinePolicyController
+                await RoutinePolicyController(self).choose()
+            elif action=='shifts': await self.shifts()
+            elif action=='legacy': await self.legacy_settings()
+
+    async def legacy_settings(self):
+        while True:
+            action=await self.view.menu(Page('PENGATURAN PENUGASAN LAMA',cards=[('MODE LAMA',['Memakai kebutuhan lokasi manual, bukan pengaturan rutin baru.'])],choices=[('patterns','Kelola pola kebutuhan manual'),('preview','Preview & simpan penugasan mingguan'),('manual','Jadwal khusus manual (jalur lama)'),BACK],breadcrumb=BREAD))
+            if action in (None,'back'): return
+            if action=='patterns': await self.patterns()
+            elif action=='preview': await self.preview()
+            elif action=='manual':
+                from .admin_scheduling_wizard_001 import WizardController
+                await WizardController(self).choose()
 
     async def confirm(self,title,lines):
         return await self.view.menu(Page(title,cards=[('PERIKSA PERUBAHAN',lines)],choices=[BACK,('confirm','Ya, lanjutkan')],breadcrumb=BREAD))=='confirm'
@@ -78,19 +100,8 @@ class SchedulingController:
             else: return action=='continue'
 
     async def shifts(self):
-        while True:
-            data=await self.call(management.snapshot)
-            action=await self.view.menu(Page('MASTER SHIFT',cards=[('RINGKASAN',[f"{len(data['shifts'])} shift master · {len(_normal_shifts(data))} normal aktif", 'Jam master lama tidak diubah.'])], choices=[('list','Lihat daftar shift'),('add','Tambah shift normal'),BACK],breadcrumb=BREAD))
-            if action in (None,'back'): return
-            if action=='list':
-                await self.list_pages('DAFTAR SHIFT',[f"#{s['id']} · {_shift_label(s)} · {'Aktif' if s['is_active'] else 'Nonaktif'}" for s in data['shifts']])
-            elif action=='add':
-                v=await self.view.form('TAMBAH SHIFT NORMAL',[Field('name','Nama shift'),Field('start','Jam mulai HH:MM','07:00'),Field('end','Jam selesai HH:MM','12:00')])
-                if v is None: continue
-                start,end=_time(v['start']),_time(v['end'])
-                if await self.confirm('KONFIRMASI SHIFT',[v['name'],f'{start:%H:%M}–{end:%H:%M} WIB','Membuat master baru; belum menjadwalkan petugas.']):
-                    sid=await self.call(management.create_shift,v['name'],start,end,confirmed=True)
-                    await self.parent.message('MASTER SHIFT',f'Shift #{sid} berhasil dibuat.',success=True)
+        from .admin_master_shift import MasterShiftController
+        await MasterShiftController(self).choose()
 
     async def patterns(self):
         while True:

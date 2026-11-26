@@ -1,0 +1,55 @@
+--- a/app/ui/admin_scheduling_01d2.py
++++ b/app/ui/admin_scheduling_01d2.py
+@@ -46,14 +46,14 @@
+ 
+     async def choose(self):
+         while True:
+-            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('MULAI DARI TUJUAN',[
+-                'Buat jadwal: pilih tanggal, shift, fasilitas, preview lalu simpan.', 'Kelola jadwal: lihat penugasan yang sudah ada.'])],
+-                choices=[('wizard','01  Buat jadwal'),('monitor','02  Kelola jadwal'),('availability','03  Ketersediaan petugas'),('settings','04  Pengaturan penjadwalan'),BACK],breadcrumb=BREAD))
++            action=await self.view.menu(Page('JADWAL & PENUGASAN',cards=[('PILIH PEKERJAAN',[
++                'Buat Jadwal Pelayanan: lihat rancangan otomatis atau gunakan jalur simpan manual.', 'Lihat Jadwal: periksa penugasan yang sudah ada.', 'Pengaturan Jam Pelayanan: atur hari dan shift rutin sekali saja.'])],
++                choices=[('wizard','01  Buat Jadwal Pelayanan'),('monitor','02  Lihat Jadwal'),('availability','03  Izin & Penggantian Petugas'),('settings','04  Pengaturan Jam Pelayanan'),BACK],breadcrumb=BREAD))
+             if action in (None,'back'): return
+             try:
+                 if action=='wizard':
+-                    from .admin_scheduling_wizard_001 import WizardController
+-                    await WizardController(self).choose()
++                    from .admin_routine_allocation_003 import RoutineAllocationController
++                    await RoutineAllocationController(self).choose()
+                 elif action=='settings': await self.settings()
+                 elif action=='availability':
+                     from .admin_staff_availability_01f1 import StaffAvailabilityController
+@@ -66,13 +66,19 @@
+ 
+     async def settings(self):
+         while True:
+-            action=await self.view.menu(Page('PENGATURAN PENJADWALAN',choices=[('routine','Pengaturan Pelayanan Rutin'),('shifts','Master Shift'),('patterns','Kebutuhan Operasional'),('preview','Preview & Publikasi Mingguan (lama)'),BACK],breadcrumb=BREAD))
++            action=await self.view.menu(Page('PENGATURAN JAM PELAYANAN',cards=[('PENGATURAN AWAL',['Atur hari & shift rutin untuk rancangan otomatis.','Master Shift menyimpan template jam.','Menu lama tetap tersedia untuk penugasan sebelum integrasi.'])],choices=[('routine','01  Atur & Lihat Hari / Shift Rutin'),('shifts','02  Kelola Master Shift'),('legacy','03  Pengaturan Penugasan Lama'),BACK],breadcrumb=BREAD))
+             if action in (None,'back'): return
+             if action=='routine':
+                 from .admin_routine_policy_002b import RoutinePolicyController
+                 await RoutinePolicyController(self).choose()
+             elif action=='shifts': await self.shifts()
+-            elif action=='patterns': await self.patterns()
++            elif action=='legacy': await self.legacy_settings()
++
++    async def legacy_settings(self):
++        while True:
++            action=await self.view.menu(Page('PENGATURAN PENUGASAN LAMA',cards=[('MODE LAMA',['Memakai kebutuhan lokasi manual, bukan pengaturan rutin baru.'])],choices=[('patterns','Kelola pola kebutuhan manual'),('preview','Preview & simpan penugasan mingguan'),BACK],breadcrumb=BREAD))
++            if action in (None,'back'): return
++            if action=='patterns': await self.patterns()
+             elif action=='preview': await self.preview()
+ 
+     async def confirm(self,title,lines):
+--- a/app/ui/admin_routine_policy_002b.py
++++ b/app/ui/admin_routine_policy_002b.py
+@@ -38,7 +38,7 @@
+             current, upcoming = data['current'], data['upcoming']
+             lines = [f"Berlaku sejak {current['effective_from']}" if current else 'Belum ada pengaturan yang berlaku.',
+                      f"Versi berikutnya mulai {upcoming['effective_from']}" if upcoming else 'Belum ada versi mendatang.',
+-                     'Pengaturan ini belum digunakan generator lama.']
++                     'Dipakai untuk rancangan otomatis; publikasi baru belum terintegrasi.']
+             choices = [('add', 'Atur hari dan shift pelayanan')]
+             if current: choices.append(('current', 'Lihat pengaturan yang berlaku'))
+             if data['versions']: choices.append(('history', 'Riwayat & versi mendatang'))

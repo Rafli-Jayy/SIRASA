@@ -1,0 +1,440 @@
+diff --git a/app/ui/admin_routine_policy_002b.py b/app/ui/admin_routine_policy_002b.py
+index 9b3eab4..6f2cd86 100644
+--- a/app/ui/admin_routine_policy_002b.py
++++ b/app/ui/admin_routine_policy_002b.py
+@@ -1,6 +1,7 @@
+ """Routine settings on the existing Admin workspace. No writes on render."""
+ from datetime import date, timedelta
+-from .admin_workspace import Page, Field
++from .admin_workspace import Field
++from .admin_schedule_layout import schedule_page as Page
+ from ..services import routine_policy_service as policy
+ from ..services.routine_schedule_service import DAYS, build_routine
+ from ..utils.permissions import AccessDenied
+diff --git a/app/ui/admin_schedule_flow_004.py b/app/ui/admin_schedule_flow_004.py
+index a33a63c..886cd8c 100644
+--- a/app/ui/admin_schedule_flow_004.py
++++ b/app/ui/admin_schedule_flow_004.py
+@@ -1,6 +1,7 @@
+ """UI-FLOW-002: one task, direct selection, optional detail, explicit save."""
+ from datetime import date,timedelta
+-from .admin_workspace import Page,Field
++from .admin_workspace import Field
++from .admin_schedule_layout import schedule_page as Page
+ from .admin_routine_policy_002b import RoutinePolicyController, shift_label, day_lines
+ from .admin_routine_allocation_003 import detail_lines
+ from ..services import routine_publish_service as flow
+@@ -17,26 +18,23 @@ def period_label(days):
+ 
+ 
+ def proposal_summary(plan):
+-    """Complete compact review: affected facilities and deadlines are not hidden."""
++    """One short summary per shift; complete reasons remain in the detail view."""
+     rows=[]
+-    labels={'DIPERTAHANKAN':'Jadwal lama dipertahankan','BELUM DIATUR':'Jam pelayanan belum dipilih',
+-            'TIDAK ADA SHIFT RUTIN':'Tidak ada pelayanan yang dipilih','LEWAT':'Tanggal sudah berlalu',
+-            'PERLU DIKELOLA':'Tidak dapat ditambahkan','PERLU DIPERIKSA':'Jam perlu diperiksa',
+-            'BELUM ADA USULAN':'Belum ada penugasan yang sesuai','ADA USULAN':'Usulan baru'}
++    labels={'DIPERTAHANKAN':'Jadwal lama tetap','BELUM DIATUR':'Jam belum dipilih',
++            'TIDAK ADA SHIFT RUTIN':'Tidak ada pelayanan','LEWAT':'Tanggal lewat',
++            'PERLU DIKELOLA':'Tidak dapat ditambah','PERLU DIPERIKSA':'Jam perlu diperiksa',
++            'BELUM ADA USULAN':'Tidak ada usulan','ADA USULAN':'Usulan baru'}
+     for d in plan.days:
+-        rows.append(f'{d.day} · {labels.get(d.state,d.state)}')
+-        rows.extend(d.notes)
++        status=labels.get(d.state,d.state)
++        notes=f' · {len(d.notes)} catatan' if d.notes else ''
++        rows.append(f'{d.day:%d/%m}  {DAYS[d.day.weekday()]} · {status}{notes}')
+         for s in d.shifts:
+-            counts={r:sum(f.user_id is not None and f.role==r for f in s.facilities) for r in ('LOKET','POLI','DOKTER')}
+-            rows.append(f'  {s.shift.name} {s.shift.start:%H:%M}–{s.shift.end:%H:%M} · '+ ' / '.join(f'{counts[r]} {r.title()}' for r in counts))
+-            if s.reason: rows.append(f'  {s.reason}')
+-            unavailable={}
+-            for f in s.facilities:
+-                if f.user_id is None:unavailable.setdefault(f.reason,[]).append(f.name)
+-            rows.extend(f'  {", ".join(locations)}: {reason}' for reason,locations in unavailable.items())
+-    if plan.request.policy:
+-        rows.append(f'Pengaturan mingguan baru mulai {plan.request.policy.effective_from}:')
+-        rows.extend(day_lines(plan.request.policy.rows))
++            counts=[sum(f.user_id is not None and f.role==r for f in s.facilities) for r in ('LOKET','POLI','DOKTER')]
++            missing=sum(f.user_id is None for f in s.facilities)
++            outcome=(f'L {counts[0]} / P {counts[1]} / D {counts[2]}')
++            if missing: outcome+=f' · {missing} tidak terisi'
++            if s.reason: outcome+=' · tidak ada usulan' if not any(counts) else ' · ada catatan'
++            rows.append(f'  {s.shift.name} {s.shift.start:%H:%M}–{s.shift.end:%H:%M} | {outcome}')
+     return rows
+ 
+ 
+@@ -53,17 +51,17 @@ class ScheduleFlowController:
+             _, sunday=week_bounds(today)
+             action=await self.view.menu(Page('BUAT JADWAL PELAYANAN',cards=[('KAPAN PELAYANAN AKAN DILAKSANAKAN?',[
+                 'Pilih periode. Fasilitas dan petugas ditentukan otomatis.'])],choices=[
+-                    ('current',f'01 Sisa Minggu Ini · {today:%d/%m}–{sunday:%d/%m/%Y}'),
+-                    ('next',f'02 Minggu Depan · {sunday+timedelta(days=1):%d/%m}–{sunday+timedelta(days=7):%d/%m/%Y}'),
+-                    ('both',f'03 Minggu Ini & Minggu Depan · {today:%d/%m}–{sunday+timedelta(days=7):%d/%m/%Y}'),
+-                    ('special','04 Tanggal Tertentu'),BACK],breadcrumb=BREAD))
++                    ('current',f'Sisa Minggu Ini · {today:%d/%m}–{sunday:%d/%m/%Y}'),
++                    ('period_next',f'Minggu Depan · {sunday+timedelta(days=1):%d/%m}–{sunday+timedelta(days=7):%d/%m/%Y}'),
++                    ('both',f'Minggu Ini & Minggu Depan · {today:%d/%m}–{sunday+timedelta(days=7):%d/%m/%Y}'),
++                    ('special','Tanggal Tertentu'),BACK],breadcrumb=BREAD))
+             if action in (None,'back'): return
+             day=None
+             if action=='special':
+                 val=await self.view.form('TANGGAL PELAYANAN',[Field('day','Tanggal YYYY-MM-DD',str(today+timedelta(days=1)))])
+                 if val is None: continue
+                 day=date.fromisoformat(val['day'].strip())
+-            days=await self.parent.call(flow.dates,action,day)
++            days=await self.parent.call(flow.dates,'next' if action=='period_next' else action,day)
+             await self.work(flow.Request(days),special=action=='special')
+ 
+     async def adjust_days(self,targets,selected):
+@@ -158,11 +156,21 @@ class ScheduleFlowController:
+         usable=flow.saveable(plan);names=dict(plan.names)
+         targets=tuple(d.day for d in plan.days if d.state not in ('DIPERTAHANKAN','LEWAT','PERLU DIKELOLA'))
+         rows=proposal_summary(plan)
++        unallocated=sum(f.user_id is None for d in usable for s in d.shifts for f in s.facilities)
++        unavailable_shifts=sum(not any(f.user_id is not None for f in s.facilities) for d in plan.days for s in d.shifts)
+         count=sum(len(flow.proposed(d)) for d in usable)
+         shifts=sum(any(f.user_id is not None for f in s.facilities) for d in usable for s in d.shifts)
+         while True:
+             choices=([('save','Simpan jadwal pelayanan')] if usable else [])+[('detail','Lihat rincian petugas')]+([('edit','Sesuaikan hari & shift')] if targets else [])+[('back','Batal')]
+-            action=await self.view.menu(Page('PERIKSA JADWAL PELAYANAN',cards=[('RINGKASAN',[period_label(plan.request.days),f'{len(usable)} hari · {shifts} shift · {count} penugasan baru','Jadwal lama tetap dipertahankan.']),('RANCANGAN PER TANGGAL',rows)],choices=choices,breadcrumb=BREAD))
++            summary=[period_label(plan.request.days),f'{len(usable)} hari · {shifts} shift · {count} penugasan baru',
++                     f'{len(plan.days)-len(usable)} tanggal lain tidak disimpan.',
++                     'Jadwal lama tetap dipertahankan.']
++            if unallocated:summary.append(f'{unallocated} fasilitas pada hari yang diusulkan tidak terisi.')
++            if unavailable_shifts:summary.append(f'{unavailable_shifts} shift tanpa penugasan tidak disimpan.')
++            if plan.request.policy:summary.append(f'Jam mingguan baru mulai {plan.request.policy.effective_from}.')
++            action=await self.view.menu(Page('PERIKSA JADWAL PELAYANAN',cards=[('RINGKASAN',summary),('RANCANGAN PER TANGGAL',rows)],
++                choices=choices,breadcrumb=BREAD,compact=True,pinned=True,card_kinds={1:'info'},
++                summary='L = Loket · P = Poli · D = Dokter. Rincian memuat nama fasilitas, petugas dan alasan.'))
+             if action in (None,'back'):return None
+             if action=='detail':
+                 # Optional, not a prerequisite of save.
+@@ -174,10 +182,8 @@ class ScheduleFlowController:
+                 if changed is not None:return changed
+             elif action=='save' and usable:
+                 confirm_lines=[f'{len(usable)} hari · {shifts} shift · {count} penugasan baru.',f'{len(plan.days)-len(usable)} tanggal lain tidak disimpan.', 'Jadwal lama tetap dipertahankan.']
+-                # The preview already contains every date and affected location.
+-                # Repeat only essential consequences at confirmation.
+-                unallocated=sum(f.user_id is None for d in usable for s in d.shifts for f in s.facilities)
+-                unavailable_shifts=sum(not any(f.user_id is not None for f in s.facilities) for d in plan.days for s in d.shifts)
++                # Full reasons remain accessible in the optional detail; retain the
++                # aggregate consequences at the final confirmation.
+                 if unallocated:confirm_lines.append(f'{unallocated} fasilitas pada shift yang diusulkan tidak dialokasikan; tidak dibuka.')
+                 if unavailable_shifts:confirm_lines.append(f'{unavailable_shifts} shift tanpa penugasan tidak disimpan.')
+                 if plan.request.policy:
+@@ -217,7 +223,7 @@ class ScheduleCalendarController:
+         if n:return f'{n} shift terjadwal'
+         if rows and all(s.status=='DITUTUP' for s in rows):return 'Shift ditutup'
+         if rows:return 'Riwayat / belum ada petugas'
+-        if day<report.observed_at.date():return 'Sudah berlalu · tidak terjadwal'
++        if day<report.observed_at.date():return 'Lewat · tanpa jadwal'
+         if day in report.protected:return 'Perlu pemeriksaan jadwal'
+         return 'Belum terjadwal'
+ 
+@@ -226,7 +232,7 @@ class ScheduleCalendarController:
+         while True:
+             report=await self.parent.call(calendar.read_week,day)
+             day=report.begin
+-            rows=[(d,f'{DAYS[d.weekday()]}, {d:%d/%m} · {self.day_status(report,d)}') for d in report.days]
++            rows=[(d,f'{DAYS[d.weekday()]:<7} {d:%d/%m}  |  {self.day_status(report,d)}') for d in report.days]
+             cards=[]
+             if saved is not None:
+                 cards.append(('JADWAL BERHASIL DISIMPAN',[f'{len(saved.dates)} hari · {len(saved.daily_ids)} shift · {len(saved.assignment_ids)} penugasan baru','Penugasan tersimpan; bukan tanda petugas sudah hadir.']))
+diff --git a/app/ui/admin_schedule_layout.py b/app/ui/admin_schedule_layout.py
+new file mode 100644
+index 0000000..ccbf96c
+--- /dev/null
++++ b/app/ui/admin_schedule_layout.py
+@@ -0,0 +1,23 @@
++"""Opt-in presentation rules for Admin scheduling. No business decisions here."""
++import re
++
++CONTENT_WIDTH = 84
++
++
++def schedule_page(title, **kwargs):
++    """Reuse the existing Page and renderer with a consistent scheduling layout."""
++    from .admin_workspace import Page
++    kwargs.setdefault("compact", True)
++    return Page(title, schedule_compact=True, **kwargs)
++
++
++def menu_label(key, title, count):
++    """A single owner of numbering; checkboxes and navigation are not actions."""
++    title = re.sub(r'^\d{2}\s+', '', title)
++    if title.startswith(('[ ] ', '[x] ', '[X] ')):
++        return '', title, count
++    if key in ('back', 'logout', 'prev', 'next') or (
++            isinstance(key, tuple) and key and key[0] == 'page'):
++        return '     ', title, count
++    count += 1
++    return f'{count:02d}   ', title, count
+diff --git a/app/ui/admin_scheduling_01d2.py b/app/ui/admin_scheduling_01d2.py
+index 7d516f6..4941537 100644
+--- a/app/ui/admin_scheduling_01d2.py
++++ b/app/ui/admin_scheduling_01d2.py
+@@ -2,7 +2,8 @@
+ from __future__ import annotations
+ import asyncio
+ from datetime import date, time, timedelta
+-from .admin_workspace import Page, Field
++from .admin_workspace import Field
++from .admin_schedule_layout import schedule_page as Page
+ from .admin_controller import ERRORS, error_message
+ from ..services import scheduling_management_service as management
+ from ..services import scheduling_generator_service as generator
+diff --git a/app/ui/admin_weekly_grid.py b/app/ui/admin_weekly_grid.py
+index 4b3075c..3e5da94 100644
+--- a/app/ui/admin_weekly_grid.py
++++ b/app/ui/admin_weekly_grid.py
+@@ -8,6 +8,7 @@ from prompt_toolkit.layout import HSplit, VSplit, Window, Dimension, ScrollableP
+ from prompt_toolkit.layout.controls import FormattedTextControl
+ from prompt_toolkit.widgets import Frame, TextArea, Button
+ from prompt_toolkit.utils import get_cwidth
++from .admin_schedule_layout import CONTENT_WIDTH
+ from ..services.routine_schedule_service import DAYS, build_routine
+ 
+ 
+@@ -61,18 +62,19 @@ def fit(value, width):
+ def grid_fragments(draft, width, focused=True):
+     # Keep the selected column visible even on a narrow terminal. Full names and
+     # times are provided below the grid; no cell is clipped beyond the viewport.
+-    cell = 14
+-    visible = max(1, min(len(draft.ids), (width-12)//cell))
++    label_width = min(12, max(7, width-6))
++    cell = max(6, min(14, width-label_width))
++    visible = max(1, min(len(draft.ids), (width-label_width)//cell))
+     first = min(max(0,draft.col-visible+1),len(draft.ids)-visible)
+     cols = range(first,first+visible)
+-    fragments = [('class:muted', fit('Hari',12))]
++    fragments = [('class:muted', fit('Hari',label_width))]
+     for c in cols:
+         fragments.append(('class:muted',fit(draft.masters[c]['name'],cell)))
+     fragments.append(('', '\n'))
+     for r,name in enumerate((*DAYS,'Pilihan')):
+         if r == 7:
+-            fragments.append(('class:rule','─'*(12+cell*visible)+'\n'))
+-        fragments.append(('class:muted',fit(name,12)))
++            fragments.append(('class:rule','─'*(label_width+cell*visible)+'\n'))
++        fragments.append(('class:muted',fit(name,label_width)))
+         selected = draft.batch if r==7 else draft.selection[r+1]
+         for c in cols:
+             active = focused and r==draft.row and c==draft.col
+@@ -98,7 +100,7 @@ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+     error = [notice]
+     kb = KeyBindings()
+     def width():
+-        return max(26, min(100, view.app.output.get_size().columns-4))
++        return max(16, min(CONTENT_WIDTH, 12+14*len(draft.ids)+6, view.app.output.get_size().columns-4))
+     def line(text, style='muted'):
+         return Window(FormattedTextControl(lambda:[('class:'+style, text() if callable(text) else text)]),
+                       wrap_lines=True, dont_extend_height=True)
+@@ -127,23 +129,26 @@ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+             view.app.invalidate()
+         else:
+             view.finish(result)
+-    items = [line('Pilih hari dan shift. Panah: pindah sel · Enter/Spasi: centang.'),
+-             line('Tab: tindakan/tanggal · Shift-Tab: kembali · Esc: batal.'),
++    items = [line('Panah: pilih sel · Enter/Spasi: centang'),
+              Window(control,height=10,wrap_lines=False,always_hide_cursor=True),
+-             line(lambda: 'Kolom aktif: '+draft.masters[draft.col]['name']+' · '+f"{draft.masters[draft.col]['start_time']:%H:%M}–{draft.masters[draft.col]['end_time']:%H:%M}"),
+              line(lambda: ' · '.join(f"{r['name']} {r['start_time']:%H:%M}–{r['end_time']:%H:%M}" for r in draft.masters)),
+-             line('Baris Pilihan: shift untuk diterapkan sekaligus. Tab ke Senin–Jumat atau Semua hari.'),
++             line('Pilihan: terapkan shift ke beberapa hari sekaligus.'),
+              Button('Senin–Jumat',handler=lambda:apply(range(1,6)),width=22),
+              Button('Semua hari',handler=lambda:apply(range(1,8)),width=22),
+              line(f'Mulai berlaku (YYYY-MM-DD, paling awal {earliest})'),field,
+              line('Tidak mengubah jadwal yang sudah tersimpan.'),
+              line(lambda: f'{sum(bool(s) for s in draft.selection.values())} hari · {sum(map(len,draft.selection.values()))} shift per minggu'),
+              line(lambda:error[0],'error'),
+-             Button(submit_label,handler=submit,width=36),
++             Button(submit_label,handler=submit,width=max(22,get_cwidth(submit_label)+4)),
+              Button('Batal',handler=lambda:view.finish(None),width=22)]
+-    pane=ScrollablePane(HSplit(items),show_scrollbar=True,display_arrows=True)
++    pane=ScrollablePane(HSplit(items),width=lambda:Dimension.exact(width()-2),
++                        show_scrollbar=False,display_arrows=False)
+     frame=Frame(pane,width=lambda:Dimension.exact(width()))
+-    view.body=VSplit([Window(),frame,Window()])
++    def height():
++        preferred=pane.preferred_height(width()-2,pane.max_available_height).preferred+2
++        return Dimension(min=0,preferred=preferred,max=preferred)
++    view.body=HSplit([VSplit([Window(),frame,Window()],height=height),
++                      Window(height=Dimension(min=0,preferred=0))])
+     view.app.layout.focus(control)
+     view.app.invalidate()
+     try:
+diff --git a/tests/test_schedule_visual_001.py b/tests/test_schedule_visual_001.py
+new file mode 100644
+index 0000000..641f95e
+--- /dev/null
++++ b/tests/test_schedule_visual_001.py
+@@ -0,0 +1,119 @@
++"""Visual acceptance slices; no database or live user data."""
++import asyncio
++import sys
++from datetime import timedelta
++from types import ModuleType, SimpleNamespace
++import pytest
++from prompt_toolkit.data_structures import Size
++from prompt_toolkit.utils import get_cwidth
++from app.ui.admin_schedule_layout import menu_label, schedule_page
++from app.ui.admin_weekly_grid import WeeklyDraft, grid_fragments, weekly_grid
++from test_weekly_grid_002b import MASTERS, START
++from test_routine_publish_004 import db, ui004, f, DAY, ADMIN
++
++
++def test_numbering_single_owner():
++    count = 0
++    rendered=[]
++    for key,label in [('current','01 Sisa Minggu Ini'),('next_period','02 Minggu Depan'),('both','03 Minggu Ini & Minggu Depan'),('special','04 Tanggal Tertentu')]:
++        prefix, text, count = menu_label(key,label,count)
++        rendered.append(prefix+text)
++    assert rendered == ['01   Sisa Minggu Ini','02   Minggu Depan','03   Minggu Ini & Minggu Depan','04   Tanggal Tertentu']
++
++
++def test_checkboxes_not_numbered():
++    for key,label in [(1,'[ ] Pagi'),('weekly','[x] Gunakan juga sebagai pengaturan mingguan'),(DAY,'[ ] Kamis')]:
++        assert menu_label(key,label,0) == ('',label,0)
++    assert menu_label('done','Susun jadwal pelayanan',0) == ('01   ','Susun jadwal pelayanan',1)
++    assert menu_label('prev','Minggu sebelumnya',7)[2] == 7
++    assert menu_label('back','Kembali',7)[2] == 7
++
++
++def test_schedule_page_opt_in(ui004):
++    page=schedule_page('TEST',choices=[('back','Kembali')])
++    assert page.schedule_compact is True
++
++
++def test_review_summary_compact_and_full_details_available(ui004,db):
++    days=tuple(DAY+timedelta(days=i) for i in range(7))
++    plan=f.preview(ADMIN,f.Request(days,tuple((d,(1,4)) for d in days)))
++    summary=ui004.proposal_summary(plan)
++    assert len(summary)==len(plan.days)+sum(len(d.shifts) for d in plan.days)
++    assert any('tidak terisi' in r for r in summary)
++    assert max(map(len,summary))<84
++    detail=[line for d in plan.days for line in ui004.detail_lines(d,dict(plan.names))]
++    for d in plan.days:
++        for s in d.shifts:
++            for fac in s.facilities:
++                if fac.user_id is None:
++                    assert any(fac.name in r and fac.reason in r for r in detail)
++
++
++@pytest.mark.parametrize('columns,rows',[(40,25),(80,40),(200,55)])
++def test_real_grid_render_height_and_keyboard(monkeypatch,columns,rows):
++    from prompt_toolkit.application import Application
++    from prompt_toolkit.input import create_pipe_input
++    from prompt_toolkit.output import DummyOutput
++    from prompt_toolkit.layout import Layout,DynamicContainer,Window
++    from prompt_toolkit.key_binding import KeyBindings
++    ws=ModuleType('app.ui.admin_workspace')
++    ws.Page=lambda title,**kw:SimpleNamespace(title=title,**kw)
++    monkeypatch.setitem(sys.modules,'app.ui.admin_workspace',ws)
++    class Output(DummyOutput):
++        def get_size(self):return Size(rows=rows,columns=columns)
++    async def run():
++        with create_pipe_input() as pipe:
++            view=SimpleNamespace(body=Window(),motion=SimpleNamespace(announce=lambda _:None))
++            kb=KeyBindings()
++            @kb.add('tab')
++            def tab(e):e.app.layout.focus_next()
++            @kb.add('escape',eager=True)
++            def esc(e):view.finish(None)
++            view.app=Application(layout=Layout(DynamicContainer(lambda:view.body)),key_bindings=kb,input=pipe,output=Output(),full_screen=True)
++            def finish(v):
++                if not view.future.done():view.future.set_result(v)
++            view.finish=finish
++            result=[];screens=[]
++            async def flow():
++                try:result.append(await weekly_grid(view,masters=MASTERS,selection={},batch={4},effective=START,earliest=START,breadcrumb='Test'))
++                except Exception as e:view.app.exit(exception=e);return
++                view.app.exit()
++            async def keys():
++                await asyncio.sleep(.12)
++                screen=view.app.renderer.last_rendered_screen
++                assert screen is not None
++                lines=[''.join(screen.data_buffer[y][x].char for x in range(columns)).rstrip() for y in range(rows)]
++                screens.extend(lines)
++                pipe.send_text('\r\t\t\t\t\r')
++            def start():view.app.create_background_task(flow());view.app.create_background_task(keys())
++            await asyncio.wait_for(view.app.run_async(pre_run=start),4)
++            return result[0],screens
++    result,screen=asyncio.run(run())
++    assert result[1][1]=={1}
++    assert any('Senin' in line for line in screen)
++    if rows>=40:
++        border=[i for i,line in enumerate(screen) if '└' in line and '┘' in line]
++        assert border and border[-1]<rows-4, screen
++        assert any('Gunakan pengaturan mingguan' in line for line in screen)
++
++
++def test_period_next_is_numbered_action_not_calendar_navigation(ui004,monkeypatch):
++    from app.services import routine_policy_service as policy
++    actions=iter(['period_next','back']);seen=[]
++    class View:
++        async def menu(self,p):
++            seen.append(p)
++            return next(actions)
++    class Parent:
++        view=View()
++        async def call(self,fn,*a):
++            if fn is policy.snapshot:return {'today':DAY}
++            assert fn is f.dates and a==('next',None)
++            return (DAY+timedelta(days=7),)
++    async def work(self,request,**kw):assert request.days==(DAY+timedelta(days=7),)
++    monkeypatch.setattr(ui004.ScheduleFlowController,'work',work)
++    asyncio.run(ui004.ScheduleFlowController(Parent()).choose())
++    count=0; prefixes=[]
++    for key,label in seen[0].choices[:4]:
++        prefix,_,count=menu_label(key,label,count);prefixes.append(prefix.strip())
++    assert prefixes==['01','02','03','04']
+diff --git a/app/ui/admin_workspace.py b/app/ui/admin_workspace.py
+--- a/app/ui/admin_workspace.py
++++ b/app/ui/admin_workspace.py
+@@ -21,6 +21,7 @@
+ from .ui_theme import STYLE, ActionButton
+ from .animations import Motion, WAVES, FRAME_SECONDS
+ from .auth_workspace import safe_text
++from .admin_schedule_layout import CONTENT_WIDTH, menu_label
+ from ..realtime import ChangeSignal, listen_changes
+ from .admin_components import clip, pad, wrap_cells, make_card, equal_height, table_columns, value_style, metric_card, compact_metric_card, calendar_card, loket_animation_kind, loket_motion_signature
+ 
+@@ -66,6 +67,7 @@ class AdminActionButton(ActionButton):
+     compact: bool = False
+     pinned: bool = False
+     voice_cards: set[int] = field(default_factory=set)
++    schedule_compact: bool = False
+ 
+ 
+ 
+@@ -245,7 +247,7 @@ class AdminWorkspace:
+ 
+     def _rows(self):
+         cols = max(1,self.app.output.get_size().columns)
+-        width = max(4,min(100,cols-2))
++        width = max(4,min(CONTENT_WIDTH if self.page.schedule_compact else 100,cols-2))
+         rows=[]
+         self._card_ends=[]
+         def append(fragments, span=None):
+@@ -325,7 +327,7 @@ class AdminWorkspace:
+             for part in wrap_cells(self.page.notice,width):centered(part,'class:error' if self.page.error else 'class:warning')
+         if not rows or rows[-1]:rows.append([])
+         self._menu_start=len(rows)
+-        group=min(width,self.menu_group)
++        group=width if self.page.schedule_compact else min(width,self.menu_group)
+         cursor=len(rows);action_num=0; was_data=False
+         digits=max([3]+[len(str(n)) for n,_ in self.page.table_rows.values()])
+         cols_spec=table_columns(self.page.table_columns,width-7-digits,gap=3) if self.page.table_columns else []
+@@ -383,7 +385,9 @@ class AdminWorkspace:
+                     centered('Kolom lain tersedia pada rincian.','class:muted')
+             if key in ('back','logout') and i>0:
+                 append([('class:rule','─'*group)],group)
+-            if isinstance(key,int): # legacy history: wrap full text
++            if self.page.schedule_compact:
++                prefix,title,action_num=menu_label(key,title,action_num)
++            elif isinstance(key,int): # legacy history: wrap full text
+                 prefix=''
+             elif key in ('back','logout','prev','next') or isinstance(key,tuple) and key[0]=='page':prefix='     '
+             else:

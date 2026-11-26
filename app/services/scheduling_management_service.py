@@ -143,7 +143,7 @@ def move_patterns(session, expected_rows, target_shift_id, *, confirmed=False):
         for old in expected:
             if fresh.get(old['id'])!=old or old['shift_id']==target_shift_id:
                 raise ManagementError('Pola berubah, sudah berlaku, atau shift tujuan sama. Muat ulang.')
-            # Allow moving legacy invalid hours, but enforce old H-8 as well.
+            # Allow moving legacy invalid hours, but enforce old 3 jam sebelum shift as well.
             original=next((s for s in data['shifts'] if s['id']==old['shift_id']),None)
             if original is None: raise ManagementError('Shift lama tidak ditemukan.')
             new={**old,'shift_id':target_shift_id}

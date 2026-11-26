@@ -203,7 +203,7 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
         try:
             validate_normal_change(now, new=s.window)
         except SchedulingRuleError as exc:
-            finish('LEWAT_H8', str(exc))
+            finish('LEWAT_H3', str(exc))
             continue
         eligible = qualified - {e.user_id for e in by_day[s.day]}
         pending[s.day].append((s, ids, tuple(sorted(eligible))))

@@ -68,15 +68,15 @@ def test_blocked_input_preserved():
     assert p.state == 'TERBLOKIR' and p.reasons == ('Shift di luar batas',)
 
 
-def test_h8_exact_boundary():
+def test_h3_exact_boundary():
     s = slot()
-    assert run(s, now=s.window.starts_at-timedelta(hours=8)).slots[0].state == 'USULAN'
-    assert run(s, now=s.window.starts_at-timedelta(hours=8)+timedelta(seconds=1)).slots[0].state == 'LEWAT_H8'
+    assert run(s, now=s.window.starts_at-timedelta(hours=3)).slots[0].state == 'USULAN'
+    assert run(s, now=s.window.starts_at-timedelta(hours=3)+timedelta(seconds=1)).slots[0].state == 'LEWAT_H3'
 
 
 def test_today_and_past_dates():
-    p = run(slot(), slot(day=MON+timedelta(days=1)), now=datetime(2026,12,1,0,tzinfo=WIB))
-    assert [x.state for x in p.slots] == ['LEWAT','LEWAT_H8']
+    p = run(slot(), slot(day=MON+timedelta(days=1)), now=datetime(2026,12,1,4,1,tzinfo=WIB))
+    assert [x.state for x in p.slots] == ['LEWAT','LEWAT_H3']
 
 
 @pytest.mark.parametrize('start', [time(11), time(12), time(12,29)])
@@ -89,7 +89,7 @@ def test_same_shift_multiple_locations_allowed():
     assert all(x.state == 'USULAN' for x in run(slot(), slot(loc=2)).slots)
 
 
-def test_existing_full_unchanged_even_after_h8():
+def test_existing_full_unchanged_even_after_h3():
     s = slot()
     p, = run(s, now=datetime(2026,11,30,8,tzinfo=WIB), existing=[duty(s,2)]).slots
     assert p.state == 'TERPENUHI_EXISTING' and p.existing_ids == (2,) and not p.proposed_ids

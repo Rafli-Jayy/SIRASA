@@ -1,0 +1,46 @@
+diff --git a/app/ui/admin_schedule_flow_004.py b/app/ui/admin_schedule_flow_004.py
+--- a/app/ui/admin_schedule_flow_004.py
++++ b/app/ui/admin_schedule_flow_004.py
+@@ -269,7 +269,7 @@
+             elif shifts:
+                 if all(s.daily_id is not None for s in shifts) and any(s.status=='TERBUKA' and s.active for s in shifts):
+                     choices.append(('append','Tambah shift'))
+-                    notice='Ubah jam, tutup shift, dan hari libur belum tersedia.'
++                    notice='Ubah jam dan hari libur belum tersedia.'
+                 else:notice='Penambahan shift belum tersedia untuk jadwal lama atau hari yang ditutup.'
+             elif day in report.protected:notice='Jadwal perlu pemeriksaan sebelum dibuat.'
+             else:
+@@ -334,8 +334,32 @@
+             lines=[str(day),f'{s.start:%H:%M}–{s.end:%H:%M} WIB · {s.display_status}',f'Loket: {l} petugas · Poli: {p} petugas · Dokter: {d} petugas',f'Batas perubahan normal: {s.deadline:%d/%m/%Y %H:%M} WIB']
+             if s.index is None:lines.append('Nomor shift harian belum ditetapkan.')
+             if s.period_status=='DRAFT':lines.append('Penugasan tersimpan; periode belum terbit resmi.')
+-            action=await self.view.menu(Page(f'KELOLA {s.label.upper()}',cards=[('DETAIL SHIFT',lines)],choices=[('staff','Lihat penugasan petugas'),BACK],notice='Perubahan jam, fasilitas, dan penutupan belum tersedia.',breadcrumb=CAL_BREAD))
++            choices=[('staff','Lihat penugasan petugas')]
++            if s.daily_id is not None and s.status=='TERBUKA' and report.observed_at<=s.deadline:
++                choices.append(('close','Tutup shift'))
++            action=await self.view.menu(Page(f'KELOLA {s.label.upper()}',cards=[('DETAIL SHIFT',lines)],choices=choices+[BACK],notice='Perubahan jam dan fasilitas belum tersedia.',breadcrumb=CAL_BREAD))
+             if action in (None,'back'):return
+             if action=='staff':
+                 details=[f"{a['full_name']} · {a['duty_type']} · {a['location']} · {a['status']}" for a in s.assignments]
+                 await self.view.menu(Page('PENUGASAN PETUGAS',cards=[(s.label,details or ['Belum ada petugas.'])],choices=[BACK],breadcrumb=CAL_BREAD))
++            elif action=='close':
++                await self.close_shift(s)
++
++    async def close_shift(self,shift):
++        from ..services import shift_closure_service as closure
++        result=await self.view.form('TUTUP SHIFT',[Field('reason','Alasan penutupan','')])
++        if result is None:return
++        try:
++            plan=await self.parent.call(closure.preview,shift.day,shift.daily_id,result['reason'])
++        except ValueError as exc:
++            await self.view.menu(Page('SHIFT BELUM DITUTUP',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return
++        lines=[f'{shift.day:%d/%m/%Y} · {shift.label}',f'{shift.start:%H:%M}–{shift.end:%H:%M} WIB',
++               f'{len(plan.assignment_ids)} penugasan akan dibatalkan (riwayat tetap ada).',
++               f'{sum(x.old_needed!=0 for x in plan.slots)} kebutuhan fasilitas menjadi nol.',
++               f'Alasan: {plan.reason}', 'Master, pengaturan rutin, tanggal lain dan data pasien tidak diubah.']
++        action=await self.view.menu(Page('KONFIRMASI TUTUP SHIFT',cards=[('DAMPAK PENUTUPAN',lines)],choices=[('confirm','Tutup shift'),BACK],breadcrumb=CAL_BREAD))
++        if action!='confirm':return
++        try:
++            await self.parent.call(closure.save,plan,confirmed=True)
++        except ValueError as exc:
++            await self.view.menu(Page('SHIFT BELUM DITUTUP',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD))

@@ -1,0 +1,110 @@
+diff --git a/app/services/shift_closure_service.py b/app/services/shift_closure_service.py
+--- a/app/services/shift_closure_service.py
++++ b/app/services/shift_closure_service.py
+@@ -134,22 +134,27 @@
+         fresh=_prepare(conn,session,s.day,s.daily_id,expected.reason)
+         if fresh!=expected:
+             raise ClosureError('Jadwal atau dampak berubah. Periksa ulang sebelum menyimpan.')
+-        actor=session.user_id
+-        for slot in fresh.slots:
+-            if slot.old_needed==0:
+-                continue
+-            oid=repo.zero_need(conn,s.day,s.shift_id,slot.role,slot.location_id,
+-                slot.override_id,slot.old_needed,actor,fresh.reason)
+-            management.repo.audit(conn,actor,'UPDATE' if slot.override_id is not None else 'CREATE',
+-                'operational_day_overrides',oid,f'Tutup shift #{s.daily_id}: {slot.old_needed} -> 0; {fresh.reason}')
+-        for did in fresh.assignment_ids:
+-            repo.cancel_duty(conn,s.day,s.shift_id,did,fresh.reason)
+-            management.repo.audit(conn,actor,'UPDATE','duty_assignments',did,
+-                f'Tutup shift #{s.daily_id}: TERJADWAL -> DIBATALKAN; {fresh.reason}')
+-        repo.close_daily(conn,s.day,s.daily_id,s.shift_id)
+-        management.repo.audit(conn,actor,'UPDATE','daily_shifts',s.daily_id,
+-            f'TERBUKA -> DITUTUP; {fresh.reason}')
++        write_plan(conn,session.user_id,fresh)
+         # Recheck cutoff after writes; failure rolls everything back.
+         validate_normal_change(gen.database_now(conn),old=ShiftWindow(s.day,s.start,s.end))
+         management.pub.notify_admin(conn)
+     return len(fresh.assignment_ids)
++
++
++def write_plan(conn, actor, plan):
++    """Internal transaction writer; caller must hold locks and revalidate plan."""
++    s=plan.shift
++    for slot in plan.slots:
++        if slot.old_needed==0:
++            continue
++        oid=repo.zero_need(conn,s.day,s.shift_id,slot.role,slot.location_id,
++            slot.override_id,slot.old_needed,actor,plan.reason)
++        management.repo.audit(conn,actor,'UPDATE' if slot.override_id is not None else 'CREATE',
++            'operational_day_overrides',oid,f'Tutup shift #{s.daily_id}: {slot.old_needed} -> 0; {plan.reason}')
++    for did in plan.assignment_ids:
++        repo.cancel_duty(conn,s.day,s.shift_id,did,plan.reason)
++        management.repo.audit(conn,actor,'UPDATE','duty_assignments',did,
++            f'Tutup shift #{s.daily_id}: TERJADWAL -> DIBATALKAN; {plan.reason}')
++    repo.close_daily(conn,s.day,s.daily_id,s.shift_id)
++    management.repo.audit(conn,actor,'UPDATE','daily_shifts',s.daily_id,
++        f'TERBUKA -> DITUTUP; {plan.reason}')
+diff --git a/app/ui/admin_schedule_flow_004.py b/app/ui/admin_schedule_flow_004.py
+--- a/app/ui/admin_schedule_flow_004.py
++++ b/app/ui/admin_schedule_flow_004.py
+@@ -256,11 +256,13 @@
+     async def day(self,day):
+         from ..services import schedule_calendar_service as calendar
+         saved=None
++        closed=None
+         while True:
+             report=await self.parent.call(calendar.read_week,day)
+             shifts=report.on(day)
+             cards=[]
+             if saved:cards.append(('JADWAL BERHASIL DISIMPAN',[f'{len(saved.assignment_ids)} penugasan baru.']))
++            if closed:cards.append(('SHIFT DITUTUP',[f'{closed[0]} shift · {closed[1]} penugasan dibatalkan.']))
+             table_rows, metrics = day_table(shifts)
+             metric_index = len(cards)
+             cards.append((f'{DAYS[day.weekday()]}, {day:%d/%m/%Y}', [] if shifts else [self.day_status(report,day)]))
+@@ -274,11 +276,20 @@
+             elif day in report.protected:notice='Jadwal perlu pemeriksaan sebelum dibuat.'
+             else:
+                 choices.append(('create','Buat jadwal tanggal ini'));notice=''
++            opened=[s for s in shifts if s.status=='TERBUKA']
++            if (day>=report.observed_at.date() and len(opened)>1
++                and all(s.daily_id is not None and s.status in ('TERBUKA','DITUTUP') for s in shifts)
++                and all(report.observed_at<=s.deadline for s in opened)):
++                choices.append(('close_day','Tutup semua shift'))
+             action=await self.view.menu(Page('JADWAL HARIAN',cards=cards,card_metrics={metric_index:metrics},
+                 table_columns=DAY_COLUMNS if shifts else [],table_rows=table_rows,
+                 choices=choices+[BACK],notice=notice,breadcrumb=CAL_BREAD))
+             if action in (None,'back'):return
+-            if action=='create':
++            closed=None
++            if action=='close_day':
++                closed=await self.close_day(day)
++                if closed is not None:saved=None
++            elif action=='create':
+                 creator=ScheduleFlowController(self.parent,return_to_day=True)
+                 await creator.work(flow.Request((day,)),special=True)
+                 saved=creator.last_result
+@@ -286,6 +297,24 @@
+                 result=await self.append(day)
+                 if result is not None:saved=result
+             elif isinstance(action,tuple) and action[0]=='shift':await self.shift(day,action[1])
++
++    async def close_day(self,day):
++        from ..services import day_closure_service as closure
++        result=await self.view.form('TUTUP SEMUA SHIFT',[Field('reason','Alasan penutupan','')])
++        if result is None:return None
++        try:
++            plan=await self.parent.call(closure.preview,day,result['reason'])
++        except ValueError as exc:
++            await self.view.menu(Page('JADWAL BELUM DITUTUP',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return None
++        lines=[f'{day:%d/%m/%Y}',*[f'{p.shift.label} · {p.shift.start:%H:%M}–{p.shift.end:%H:%M}' for p in plan.plans],
++               f'{len(plan.assignment_ids)} penugasan akan dibatalkan.',
++               f'{plan.changed_slots} kebutuhan fasilitas menjadi nol.',f'Alasan: {plan.reason}',
++               'Riwayat tetap ada. Ini penutupan normal, bukan hari libur resmi.']
++        action=await self.view.menu(Page('KONFIRMASI TUTUP SEMUA SHIFT',cards=[('DAMPAK PENUTUPAN',lines)],choices=[('confirm','Tutup semua shift'),BACK],breadcrumb=CAL_BREAD))
++        if action!='confirm':return None
++        try:return await self.parent.call(closure.save,plan,confirmed=True)
++        except ValueError as exc:
++            await self.view.menu(Page('JADWAL BELUM DITUTUP',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return None
+ 
+     async def append(self,day):
+         from ..services import shift_append_service as addition

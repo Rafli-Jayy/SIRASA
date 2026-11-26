@@ -1,0 +1,482 @@
+diff --git a/app/repositories/shift_append_repo.py b/app/repositories/shift_append_repo.py
+new file mode 100644
+index 0000000..f32997e
+--- /dev/null
++++ b/app/repositories/shift_append_repo.py
+@@ -0,0 +1,24 @@
++"""UI-FLOW-004A: read exact date dependencies; insert one shift only."""
++from .scheduling_inputs_repo import _rows
++
++
++def dependencies(conn, day):
++    return _rows(conn, '''SELECT shift_id, 'Penugasan' AS source FROM sirasa.duty_assignments WHERE work_date=%s
++        UNION SELECT shift_id, 'Kebutuhan fasilitas' FROM sirasa.operational_day_overrides WHERE service_date=%s
++        UNION SELECT shift_id, 'Sesi Poli' FROM sirasa.clinic_sessions WHERE service_date=%s
++        ORDER BY 1,2''', (day,day,day))
++
++
++def period(conn, begin):
++    rows = _rows(conn, '''SELECT id,status,published_from FROM sirasa.scheduling_periods
++        WHERE week_start=%s''', (begin,))
++    return rows[0] if rows else None
++
++
++def insert_daily(conn, period_id, day, shift, index, actor):
++    with conn.cursor() as cur:
++        cur.execute('''INSERT INTO sirasa.daily_shifts
++            (period_id,work_date,shift_id,start_time,end_time,shift_index,created_by)
++            VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id''',
++            (period_id,day,shift.shift_id,shift.start,shift.end,index,actor))
++        return int(cur.fetchone()[0])
+diff --git a/app/services/shift_append_service.py b/app/services/shift_append_service.py
+new file mode 100644
+index 0000000..3c67926
+--- /dev/null
++++ b/app/services/shift_append_service.py
+@@ -0,0 +1,181 @@
++"""Append one existing master shift without mutating previous dates/shifts.
++
++No custom hours or existing-shift mutation: operational readers still use master
++hours. Existing metadata and historical dependencies are never overwritten.
++"""
++from dataclasses import dataclass
++from datetime import date, datetime, time, timedelta
++from ..repositories import shift_append_repo as repo
++from ..repositories import schedule_calendar_repo as calendar_repo
++from ..repositories import routine_publish_repo as publish_repo
++from ..repositories import routine_allocation_repo as allocation_repo
++from ..repositories import scheduling_inputs_repo as inputs
++from ..repositories import scheduling_generator_repo as gen
++from ..repositories import scheduling_management_repo as cfg
++from ..repositories import scheduling_publication_repo as writer
++from ..utils.permissions import require_role
++from . import routine_allocation_service as auto
++from . import routine_publish_service as flow
++from . import schedule_calendar_service as calendar
++from . import scheduling_management_service as management
++from .routine_schedule_service import RoutineShift
++from .scheduling_rules import WIB, ShiftWindow, week_bounds, validate_normal_change, validate_shift_gap
++
++
++class AppendError(ValueError):
++    pass
++
++
++@dataclass(frozen=True)
++class Candidate:
++    shift: RoutineShift
++    reason: str = ''
++
++
++@dataclass(frozen=True)
++class Options:
++    day: date
++    existing: tuple
++    candidates: tuple[Candidate, ...]
++    period_id: int
++    index: int | None
++
++
++@dataclass(frozen=True)
++class Plan:
++    options: Options
++    proposal: auto.DayProposal
++    legacy: tuple
++    names: tuple
++
++
++def _options(conn, session, day):
++    management._authorized(conn,session)
++    if type(day) is not date:
++        raise AppendError('Tanggal tidak valid.')
++    now=gen.database_now(conn).astimezone(WIB)
++    if day<now.date():
++        raise AppendError('Tanggal sudah berlalu.')
++    begin,end=week_bounds(day)
++    period=repo.period(conn,begin)
++    daily,assign=calendar_repo.read(conn,day,day)
++    shifts=calendar.build_calendar(now,begin,end,daily,assign,{}).on(day)
++    if not period or not shifts or any(s.daily_id is None for s in shifts):
++        raise AppendError('Identitas shift lama belum lengkap. Jadwal lama perlu rekonsiliasi sebelum ditambah.')
++    if not any(s.status=='TERBUKA' and s.active for s in shifts):
++        raise AppendError('Tidak ada shift terbuka dengan penugasan. Hari yang ditutup tidak dibuka otomatis.')
++    if any(s.status=='DITUTUP' and s.active for s in shifts):
++        raise AppendError('Ada shift ditutup tetapi masih memiliki penugasan aktif. Perlu pemeriksaan.')
++    if period['status']=='PUBLISHED' and (period['published_from'] is None or day<period['published_from']):
++        raise AppendError('Tanggal di luar cakupan periode terbit.')
++    if period['status'] not in ('DRAFT','PUBLISHED'):
++        raise AppendError('Status periode tidak dapat dikelola.')
++    indices=[s.index for s in shifts]
++    if period['status']=='DRAFT' and any(i is not None for i in indices):
++        raise AppendError('Nomor shift pada jadwal yang belum terbit perlu pemeriksaan.')
++    if any(i is None for i in indices):
++        if period['status']=='PUBLISHED' or any(i is not None for i in indices):
++            raise AppendError('Indeks shift lama belum konsisten. Perlu pemeriksaan.')
++        # DRAFT metadata has no official identity index yet. Do not stage
++        # indices out of chronological order before official publication.
++        index=None
++    else:
++        index=max(indices)+1
++        if index>2147483647:raise AppendError('Batas indeks shift tercapai.')
++    by_id={s.shift_id:s for s in shifts}
++    masters=inputs.shifts(conn)
++    master_map={m['id']:m for m in masters}
++    for s in shifts:
++        m=master_map.get(s.shift_id)
++        if not m or (s.start,s.end)!=(m['start_time'],m['end_time']):
++            raise AppendError('Jam harian berbeda dari jam kerja yang digunakan sistem pelayanan. Perlu integrasi sebelum ditambah.')
++    dependencies={r['shift_id'] for r in repo.dependencies(conn,day)}
++    # Unknown legacy overrides/sessions can represent a closed facility or an
++    # untracked shift; don't infer permission to schedule through them.
++    unknown=dependencies-set(by_id)
++    candidates=[]
++    for m in masters:
++        if not m['is_active']:continue
++        r=RoutineShift(day.isoweekday(),m['id'],m['name'],m['start_time'],m['end_time'])
++        reason=''
++        if r.shift_id in by_id:reason='Sudah tercatat pada tanggal ini.'
++        elif unknown:reason='Ada kebutuhan atau sesi lama tanpa identitas shift; perlu pemeriksaan.'
++        else:
++            try:
++                window=ShiftWindow(day,r.start,r.end)
++                validate_normal_change(now,new=window)
++                for s in shifts:
++                    if s.status=='TERBUKA':
++                        try:validate_shift_gap(ShiftWindow(day,s.start,s.end),window)
++                        except ValueError as exc:raise AppendError(f'{s.name}: {exc}') from exc
++            except ValueError as exc:reason=str(exc)
++        candidates.append(Candidate(r,reason))
++    return Options(day,shifts,tuple(candidates),period['id'],index)
++
++
++def options(session,day):
++    require_role(session,'ADMIN')
++    with management._connect() as conn:
++        inputs.begin_read_only(conn)
++        return _options(conn,session,day)
++
++
++def _prepare(conn,session,day,shift_id):
++    if type(shift_id) is not int or shift_id<=0:raise AppendError('Pilihan jam tidak valid.')
++    opt=_options(conn,session,day)
++    c=next((x for x in opt.candidates if x.shift.shift_id==shift_id),None)
++    if c is None:raise AppendError('Pilihan jam tidak tersedia.')
++    if c.reason:raise AppendError(c.reason)
++    begin,end=week_bounds(day)
++    existing=tuple(map(auto._existing,gen.existing_assignments(conn,begin,end)))
++    used={e.user_id for e in existing if e.window.work_date==day}
++    staff=[s for s in inputs.active_staff(conn) if s['id'] not in used]
++    # Filter same-day duties out of the existing list: the existing allocator
++    # protects full dates. Their staff have already been excluded above.
++    proposal,=auto.build_preview((day,),now=gen.database_now(conn),versions=(),
++        masters=inputs.shifts(conn),locations=inputs.locations(conn),
++        room_clinics={r['id']:r['clinic_id'] for r in allocation_repo.rooms(conn)},
++        staff=staff,periods=inputs.unavailability(conn,datetime.combine(day,time.min),datetime.combine(day+timedelta(days=1),time.min)),
++        eligibility=gen.doctor_room_eligibility(conn),protected={},
++        existing=tuple(e for e in existing if e.window.work_date!=day),special_shift=shift_id)
++    weekly=[r for r in inputs.weekly_demands(conn,day,day) if r['shift_id']==shift_id]
++    proposals,legacy=flow.reconcile_legacy((proposal,),weekly)
++    return Plan(opt,proposals[0],legacy,tuple(sorted(allocation_repo.staff_names(conn).items())))
++
++
++def preview(session,day,shift_id):
++    require_role(session,'ADMIN')
++    with management._connect() as conn:
++        inputs.begin_read_only(conn)
++        return _prepare(conn,session,day,shift_id)
++
++
++def saveable(plan):
++    return plan.proposal.state=='ADA USULAN' and bool(flow.proposed(plan.proposal))
++
++
++def save(session,expected,*,confirmed=False):
++    require_role(session,'ADMIN')
++    if confirmed is not True or not isinstance(expected,Plan) or not saveable(expected):
++        raise AppendError('Tidak ada penambahan shift yang disetujui.')
++    day=expected.options.day
++    with management._connect() as conn:
++        publish_repo.lock_publish(conn)
++        actual=_prepare(conn,session,day,expected.proposal.shifts[0].shift.shift_id)
++        if actual!=expected:raise AppendError('Jadwal atau ketersediaan berubah. Periksa ulang usulan.')
++        s=actual.proposal.shifts[0].shift
++        window=ShiftWindow(day,s.start,s.end)
++        validate_normal_change(gen.database_now(conn),new=window)
++        did=repo.insert_daily(conn,actual.options.period_id,day,s,actual.options.index,session.user_id)
++        cfg.audit(conn,session.user_id,'CREATE','daily_shifts',did,'UI-FLOW-004A: tambah shift tanpa mengubah jadwal lama')
++        legacy={r[:4] for r in actual.legacy}; ids=[]
++        for _,f in flow.proposed(actual.proposal):
++            if (day,s.shift_id,f.role,f.location_id) not in legacy:
++                oid=publish_repo.insert_need(conn,day,s.shift_id,f.role,f.location_id,session.user_id)
++                cfg.audit(conn,session.user_id,'CREATE','operational_day_overrides',oid,'UI-FLOW-004A: kebutuhan shift tambahan')
++            aid=writer.insert_assignment(conn,user_id=f.user_id,day=day,shift_id=s.shift_id,role=f.role,location_id=f.location_id,actor_id=session.user_id)
++            cfg.audit(conn,session.user_id,'CREATE','duty_assignments',aid,'UI-FLOW-004A: penugasan shift tambahan disetujui Admin')
++            ids.append(aid)
++        validate_normal_change(gen.database_now(conn),new=window)
++        writer.notify_admin(conn)
++    return flow.Result(tuple(ids),(did,),(day,))
+diff --git a/app/ui/admin_schedule_flow_004.py b/app/ui/admin_schedule_flow_004.py
+index 886cd8c..ecc0d15 100644
+--- a/app/ui/admin_schedule_flow_004.py
++++ b/app/ui/admin_schedule_flow_004.py
+@@ -263,7 +263,12 @@ class ScheduleCalendarController:
+                 cards.append((s.label,[f'{s.start:%H:%M}–{s.end:%H:%M} WIB · {s.display_status}',f'{l} Loket · {p} Poli · {d} Dokter (petugas)']))
+                 choices.append((('shift',s.shift_id),f'Kelola {s.label}'))
+             if day<report.observed_at.date():notice='Tanggal sudah berlalu; hanya dapat dilihat.'
+-            elif day in report.protected or shifts:notice='Tambah/ubah/tutup shift dan hari libur belum tersedia.'
++            elif shifts:
++                if all(s.daily_id is not None for s in shifts) and any(s.status=='TERBUKA' and s.active for s in shifts):
++                    choices.append(('append','Tambah shift'))
++                    notice='Ubah jam, tutup shift, dan hari libur belum tersedia.'
++                else:notice='Penambahan shift belum tersedia untuk jadwal lama atau hari yang ditutup.'
++            elif day in report.protected:notice='Jadwal perlu pemeriksaan sebelum dibuat.'
+             else:
+                 choices.append(('create','Buat jadwal tanggal ini'));notice=''
+             action=await self.view.menu(Page('JADWAL HARIAN',cards=cards,choices=choices+[BACK],notice=notice,breadcrumb=CAL_BREAD))
+@@ -272,8 +277,48 @@ class ScheduleCalendarController:
+                 creator=ScheduleFlowController(self.parent,return_to_day=True)
+                 await creator.work(flow.Request((day,)),special=True)
+                 saved=creator.last_result
++            elif action=='append':
++                result=await self.append(day)
++                if result is not None:saved=result
+             elif isinstance(action,tuple) and action[0]=='shift':await self.shift(day,action[1])
+ 
++    async def append(self,day):
++        from ..services import shift_append_service as addition
++        notice=''
++        while True:
++            try:opt=await self.parent.call(addition.options,day)
++            except ValueError as exc:
++                await self.view.menu(Page('TAMBAH SHIFT PELAYANAN',notice=str(exc),choices=[BACK],breadcrumb=CAL_BREAD));return None
++            old=[f'{s.label} | {s.start:%H:%M}–{s.end:%H:%M} | {s.display_status}' for s in opt.existing]
++            blocked=[f'{c.shift.name}: {c.reason}' for c in opt.candidates if c.reason and not any(s.shift_id==c.shift.shift_id for s in opt.existing)]
++            choices=[(c.shift.shift_id,f'{c.shift.name} | {c.shift.start:%H:%M}–{c.shift.end:%H:%M}') for c in opt.candidates if not c.reason]
++            # Tuple keys keep renderer numbering and action semantics consistent.
++            choices=[(('add',sid),label) for sid,label in choices]
++            cards=[('SHIFT YANG SUDAH ADA',[str(day),*old])]
++            if blocked:cards.append(('JAM YANG TIDAK TERSEDIA',blocked))
++            action=await self.view.menu(Page('TAMBAH SHIFT PELAYANAN',cards=cards,choices=choices+[BACK],notice=notice or ('Tidak ada pilihan jam yang memenuhi aturan.' if not choices else ''),breadcrumb=CAL_BREAD,pinned=True))
++            if action in (None,'back'):return None
++            try:plan=await self.parent.call(addition.preview,day,action[1])
++            except ValueError as exc:notice=str(exc);continue
++            d=plan.proposal;names=dict(plan.names)
++            selected=flow.proposed(d);missing=sum(f.user_id is None for s in d.shifts for f in s.facilities)
++            counts=[sum(f.role==r for _,f in selected) for r in ('LOKET','POLI','DOKTER')]
++            lines=[str(day),f'{d.shifts[0].shift.name} | {d.shifts[0].shift.start:%H:%M}–{d.shifts[0].shift.end:%H:%M}' if d.shifts else d.state,
++                   f'{counts[0]} Loket · {counts[1]} Poli · {counts[2]} Dokter',f'{missing} fasilitas tidak terisi.',*d.notes,*(s.reason for s in d.shifts if s.reason),
++                   'Jadwal lama tidak berubah.']
++            if plan.options.index is not None:lines.append(f'Nomor shift baru: {plan.options.index:02d}.')
++            while True:
++                choices=([('save','Simpan jadwal pelayanan')] if addition.saveable(plan) else [])+[('detail','Lihat rincian petugas'),BACK]
++                action=await self.view.menu(Page('PERIKSA JADWAL PELAYANAN',cards=[('SHIFT TAMBAHAN',lines)],choices=choices,breadcrumb=CAL_BREAD))
++                if action in (None,'back'):break
++                if action=='detail':
++                    await self.parent.list_pages(f'RINCIAN · {day}',detail_lines(d,names));continue
++                if action=='save' and addition.saveable(plan):
++                    confirm=await self.view.menu(Page('KONFIRMASI JADWAL PELAYANAN',cards=[('PERIKSA PERUBAHAN',lines)],choices=[('confirm','Simpan jadwal'),('back','Kembali ke rancangan')],breadcrumb=CAL_BREAD))
++                    if confirm!='confirm':continue
++                    try:return await self.parent.call(addition.save,plan,confirmed=True)
++                    except ValueError as exc:notice=str(exc);break
++
+     async def shift(self,day,shift_id):
+         from ..services import schedule_calendar_service as calendar
+         while True:
+diff --git a/tests/test_shift_append_004a.py b/tests/test_shift_append_004a.py
+new file mode 100644
+index 0000000..4b148a2
+--- /dev/null
++++ b/tests/test_shift_append_004a.py
+@@ -0,0 +1,192 @@
++"""004A: mocked repository transactions and UI, actual allocator and validations."""
++from datetime import datetime,time,timedelta
++from types import SimpleNamespace
++import asyncio
++import pytest
++from app.services import shift_append_service as a
++from app.services import routine_publish_service as f
++from app.services.scheduling_rules import WIB
++from app.utils.permissions import AccessDenied
++from test_routine_publish_004 import db,ui004,DAY,ADMIN
++from test_routine_allocation_003 import master
++from test_schedule_calendar_003 import report,assignment,daily
++
++
++def existing_row(uid=3,shift=4,role='LOKET'):
++    return dict(id=90,user_id=uid,work_date=DAY,shift_id=shift,duty_type=role,
++                counter_id=1 if role=='LOKET' else None,clinic_id=1 if role=='POLI' else None,
++                room_id=1 if role=='DOKTER' else None,station_id=None,
++                start_time=time(17,30) if shift==4 else time(7),end_time=time(21) if shift==4 else time(12))
++
++
++@pytest.fixture
++def scenario(db,monkeypatch):
++    data,state,calls=db
++    state.update(period=dict(id=30,status='DRAFT',published_from=None),daily=[daily()],
++                 assignments=[assignment(role='LOKET')],existing=[existing_row()],dependencies=[dict(shift_id=4,source='Penugasan')])
++    monkeypatch.setattr(a.repo,'period',lambda *x:state['period'])
++    monkeypatch.setattr(a.calendar_repo,'read',lambda *x:(state['daily'],state['assignments']))
++    monkeypatch.setattr(a.repo,'dependencies',lambda *x:state['dependencies'])
++    monkeypatch.setattr(a.gen,'existing_assignments',lambda *x:state['existing'])
++    def insert(c,p,d,s,index,actor):calls.append(('append',p,d,s.shift_id,index,actor));return 444
++    monkeypatch.setattr(a.repo,'insert_daily',insert)
++    return data,state,calls
++
++
++def candidate(sid):return next(c for c in a.options(ADMIN,DAY).candidates if c.shift.shift_id==sid)
++def preview(sid=1):return a.preview(ADMIN,DAY,sid)
++
++
++def test_options_read_only(scenario):
++    _,_,calls=scenario
++    assert candidate(1).reason=='' and 'Sudah tercatat' in candidate(4).reason
++    assert not any(c[0]=='append' for c in calls)
++
++
++def test_gap_30_minutes(scenario):
++    data,_,_=scenario
++    assert candidate(2).reason==''
++    data['masters'][1]=master(2,'Siang',time(12,30),time(17,1))
++    assert '30 menit' in candidate(2).reason
++
++
++def test_overlap(scenario):
++    data,_,_=scenario
++    data['masters'][1]=master(2,'Siang',time(16),time(18))
++    assert 'tumpang tindih' in candidate(2).reason
++
++
++def test_exact_h3_and_expired(scenario):
++    _,s,_=scenario
++    s['now']=datetime.combine(DAY,time(4),WIB)
++    assert candidate(1).reason==''
++    s['now']+=timedelta(seconds=1)
++    assert '3 jam' in candidate(1).reason
++
++
++def test_non_admin(scenario):
++    with pytest.raises(AccessDenied):a.options(SimpleNamespace(role='LOKET'),DAY)
++
++
++def test_used_staff_not_reassigned(scenario):
++    p=preview();assert a.saveable(p)
++    assert 3 not in {fac.user_id for _,fac in f.proposed(p.proposal)}
++
++
++def test_no_remaining_loket(scenario):
++    _,s,_=scenario;s['existing'].append(existing_row(4))
++    assert not a.saveable(preview())
++
++
++def test_qualified_only(scenario):
++    data,_,_=scenario
++    data['eligibility']={}
++    assert not a.saveable(preview())
++
++
++def test_unknown_dependency(scenario):
++    _,s,_=scenario;s['dependencies'].append(dict(shift_id=1,source='Sesi Poli'))
++    assert 'perlu pemeriksaan' in candidate(1).reason
++
++
++def test_legacy_without_metadata(scenario):
++    _,s,_=scenario;s['daily']=[]
++    with pytest.raises(a.AppendError,match='belum lengkap'):preview()
++
++
++def test_no_reopen_closed_day(scenario):
++    _,s,_=scenario;s['daily']=[daily(status='DITUTUP')];s['assignments']=[]
++    with pytest.raises(a.AppendError,match='Tidak ada shift terbuka'):preview()
++
++
++def test_snapshot_master_mismatch(scenario):
++    _,s,_=scenario;s['daily'][0]['end_time']=time(21,30)
++    with pytest.raises(a.AppendError,match='Jam harian berbeda'):preview()
++
++
++def test_append_keeps_draft_unindexed(scenario):
++    _,s,calls=scenario;p=preview();calls.clear()
++    result=a.save(ADMIN,p,confirmed=True)
++    assert result.daily_ids==(444,) and result.dates==(DAY,)
++    assert ('append',30,DAY,1,None,1) in calls
++    assert s['daily']==[daily()]
++    assert calls[:2]==[('begin',),('lock',)] and calls[-2:]==[('notify',),('commit',)]
++    assert all(c[1]['shift_id']==1 for c in calls if c[0]=='assignment')
++
++
++def test_append_published_index_after_max_even_closed(scenario):
++    data,s,calls=scenario
++    # Closed index 7 stays reserved. New Pagi is chronologically earlier than Sore.
++    s['period']=dict(id=30,status='PUBLISHED',published_from=DAY)
++    s['daily']=[dict(daily(2),period_status='PUBLISHED'),dict(daily(7,'DITUTUP'),id=9,shift_id=2,name='Siang',start_time=time(12,30),end_time=time(17),period_status='PUBLISHED')]
++    p=preview();assert p.options.index==8
++    a.save(ADMIN,p,confirmed=True)
++    assert ('append',30,DAY,1,8,1) in calls
++    assert [r['shift_index'] for r in s['daily']]==[2,7]
++
++
++def test_published_outside_coverage(scenario):
++    _,s,_=scenario;s['period']=dict(id=30,status='PUBLISHED',published_from=DAY+timedelta(days=1))
++    with pytest.raises(a.AppendError,match='cakupan'):preview()
++
++
++def test_unindexed_published_rejected(scenario):
++    _,s,_=scenario;s['period']=dict(id=30,status='PUBLISHED',published_from=DAY)
++    with pytest.raises(a.AppendError,match='indeks|Indeks'):preview()
++
++
++def test_no_confirmation(scenario):
++    _,_,calls=scenario;p=preview();calls.clear()
++    with pytest.raises(a.AppendError):a.save(ADMIN,p)
++    assert not calls
++
++
++def test_stale_preview(scenario):
++    _,s,calls=scenario;p=preview();calls.clear();s['existing'].append(existing_row(4))
++    with pytest.raises(a.AppendError,match='berubah'):a.save(ADMIN,p,confirmed=True)
++    assert calls[-1]==('rollback',) and not any(c[0]=='append' for c in calls)
++
++
++def test_writer_failure_rollback(scenario):
++    _,s,calls=scenario;p=preview();s['fail']=True;calls.clear()
++    with pytest.raises(RuntimeError):a.save(ADMIN,p,confirmed=True)
++    assert calls[-1]==('rollback',) and ('notify',) not in calls
++
++
++def test_other_master_pattern_not_modified(scenario):
++    _,s,calls=scenario
++    from test_routine_publish_004 import legacy
++    s['weekly']=[legacy(sid=4),legacy(sid=1)]
++    p=preview();assert a.saveable(p) and all(k[1]==1 for k in p.legacy)
++    a.save(ADMIN,p,confirmed=True)
++    assert not any(c[0]=='need' and c[2:5]==(1,'LOKET',1) for c in calls)
++
++
++def test_ui_append_cancel_and_save(ui004,scenario):
++    _,_,calls=scenario
++    pages=[];actions=iter([('add',1),'save','confirm'])
++    class View:
++        async def menu(self,p):pages.append(p);key=next(actions);assert key in dict(p.choices);return key
++    class Parent:
++        view=View()
++        async def call(self,fn,*args,**kwargs):return fn(ADMIN,*args,**kwargs)
++    result=asyncio.run(ui004.ScheduleCalendarController(Parent()).append(DAY))
++    assert result.daily_ids==(444,)
++    assert [p.title for p in pages]==['TAMBAH SHIFT PELAYANAN','PERIKSA JADWAL PELAYANAN','KONFIRMASI JADWAL PELAYANAN']
++    calls.clear();actions=iter([('add',1),'save','back','back','back'])
++    assert asyncio.run(ui004.ScheduleCalendarController(Parent()).append(DAY)) is None
++    assert not any(c[0]=='append' for c in calls)
++
++
++def test_ui_day_returns_after_append(ui004,monkeypatch):
++    from app.services import schedule_calendar_service as cal
++    pages=[];actions=iter(['append','back'])
++    class View:
++        async def menu(self,p):pages.append(p);key=next(actions);assert key in dict(p.choices);return key
++    class Parent:
++        view=View()
++        async def call(self,fn,*args,**kw):assert fn is cal.read_week;return report()
++    async def append(self,day):return f.Result((7,),(8,),(day,))
++    monkeypatch.setattr(ui004.ScheduleCalendarController,'append',append)
++    asyncio.run(ui004.ScheduleCalendarController(Parent()).day(DAY))
++    assert pages[-1].cards[0][0]=='JADWAL BERHASIL DISIMPAN'

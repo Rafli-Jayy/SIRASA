@@ -94,7 +94,7 @@ def test_atomic_sequence(pipeline):
 
 def test_deadline_crossed_no_success(pipeline,monkeypatch):
     conn,plan,events=pipeline
-    times=iter([NOW,NOW,NOW,plan.slots[0].slot.window.starts_at-timedelta(hours=7)])
+    times=iter([NOW,NOW,NOW,plan.slots[0].slot.window.starts_at-timedelta(hours=2)])
     monkeypatch.setattr(svc.generator_repo,'database_now',lambda c: next(times))
     with pytest.raises(SchedulingRuleError): svc._publish_on_connection(conn,ADMIN,plan)
 

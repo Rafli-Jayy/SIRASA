@@ -62,15 +62,15 @@ def test_other_day_not_counted_as_extra_shift():
     rules.validate_staff_assignment(shift(), [shift(day=DAY - timedelta(days=1))])
 
 
-def test_h8_at_boundary_crossing_midnight():
-    cutoff = at(23, day=DAY - timedelta(days=1))
+def test_h3_at_boundary():
+    cutoff = at(4)
     assert rules.normal_change_deadline(new=shift()) == cutoff
     rules.validate_normal_change(cutoff, new=shift())
     with pytest.raises(rules.SchedulingRuleError):
         rules.validate_normal_change(cutoff + timedelta(microseconds=1), new=shift())
 
 
-def test_h8_edit_uses_earliest_old_new_and_close_old():
+def test_h3_edit_uses_earliest_old_new_and_close_old():
     early, late = shift(), shift(17, 21)
     cutoff = rules.normal_change_deadline(new=early)
     assert rules.normal_change_deadline(old=late, new=early) == cutoff

@@ -21,6 +21,8 @@ from prompt_toolkit.utils import get_cwidth
 from .ui_theme import STYLE, ActionButton
 from .animations import Motion, WAVES, FRAME_SECONDS
 from .auth_workspace import safe_text
+from .admin_schedule_layout import (CONTENT_WIDTH, menu_label, schedule_table_widths,
+                                    schedule_status_style, schedule_metric_card)
 from ..realtime import ChangeSignal, listen_changes
 from .admin_components import clip, pad, wrap_cells, make_card, equal_height, table_columns, value_style, metric_card, compact_metric_card, calendar_card, loket_animation_kind, loket_motion_signature
 
@@ -66,6 +68,7 @@ class Page:
     compact: bool = False
     pinned: bool = False
     voice_cards: set[int] = field(default_factory=set)
+    schedule_compact: bool = False
 
 
 
@@ -171,8 +174,9 @@ class AdminWorkspace:
     def _header(self):
         cols=self.app.output.get_size().columns
         path=self.page.breadcrumb or self._breadcrumb(self.page.title)
+        rule_width = max(4, min(CONTENT_WIDTH, cols-2)) if self.page.schedule_compact else min(100,cols)
         return [('class:brand','S I R A S A\n'), ('class:muted',clip(self.user+' · '+path,cols)+'\n'),
-                ('class:rule','─'*min(100,cols)+'\n'), ('class:title',clip(self.page.title,cols))]
+                ('class:rule','─'*rule_width+'\n'), ('class:title',clip(self.page.title,cols))]
 
     def _footer(self):
         cols=self.app.output.get_size().columns
@@ -245,7 +249,7 @@ class AdminWorkspace:
 
     def _rows(self):
         cols = max(1,self.app.output.get_size().columns)
-        width = max(4,min(100,cols-2))
+        width = max(4,min(CONTENT_WIDTH if self.page.schedule_compact else 100,cols-2))
         rows=[]
         self._card_ends=[]
         def append(fragments, span=None):
@@ -276,7 +280,7 @@ class AdminWorkspace:
                     card_width=widths[pos]
                     title,lines=cards[n]
                     if len(group)==1:
-                        if n in self.page.card_metrics: card_width=widths[pos]=min(card_width,76)
+                        if n in self.page.card_metrics and not self.page.schedule_compact: card_width=widths[pos]=min(card_width,76)
                         elif kinds.get(n)=='queue': card_width=widths[pos]=min(card_width,60)
                         elif title in ('DAFTAR DATA','INFORMASI') or title.startswith('RIWAYAT ·'):
                             card_width=widths[pos]=min(card_width,70 if title=='INFORMASI' else 60)
@@ -293,7 +297,9 @@ class AdminWorkspace:
                             reveal=lines[0].split(' ·',1)[0]
                         elif lines[0]=='Belum ada pasien aktif':reveal=self.motion.idle_mark()
                     if n in self.page.card_metrics:
-                        if self.page.compact:
+                        if self.page.schedule_compact:
+                            rendered.append(schedule_metric_card(title,self.page.card_metrics[n],lines,card_width,accent=accent))
+                        elif self.page.compact:
                             rendered.append(compact_metric_card(title,self.page.card_metrics[n],lines,card_width,accent=accent,columns=1 if self.page.pinned and self.page.title.startswith('RIWAYAT') and len(group)>1 else 3))
                         else:rendered.append(metric_card(title,self.page.card_metrics[n],lines,card_width,accent=accent,deltas=delta,phase=phase))
                     elif kind=='calendar':
@@ -325,10 +331,12 @@ class AdminWorkspace:
             for part in wrap_cells(self.page.notice,width):centered(part,'class:error' if self.page.error else 'class:warning')
         if not rows or rows[-1]:rows.append([])
         self._menu_start=len(rows)
-        group=min(width,self.menu_group)
+        group=width if self.page.schedule_compact else min(width,self.menu_group)
         cursor=len(rows);action_num=0; was_data=False
-        digits=max([3]+[len(str(n)) for n,_ in self.page.table_rows.values()])
+        digits=max([2 if self.page.schedule_compact else 3]+[len(str(n)) for n,_ in self.page.table_rows.values()])
         cols_spec=table_columns(self.page.table_columns,width-7-digits,gap=3) if self.page.table_columns else []
+        if self.page.schedule_compact:
+            cols_spec=schedule_table_widths(cols_spec,width,digits)
         table_width=sum(n for _,_,n in cols_spec)+3*len(cols_spec)+4+digits if cols_spec else width
         data_group=min(width,table_width)
         def table_text(values,header=False):
@@ -356,9 +364,12 @@ class AdminWorkspace:
             selected=i==self.index
             style='class:selected' if selected else ''
             mark='❯ ' if selected else '  '
-            if isinstance(key,int) and key in self.page.table_rows:
+            if (isinstance(key,int) or self.page.schedule_compact) and key in self.page.table_rows:
                 was_data=True
                 number,values=self.page.table_rows[key]
+                if self.page.schedule_compact:
+                    action_num=max(action_num,number)
+                    number=str(number).zfill(2)
                 if selected:cursor=len(rows)
                 if cols_spec:
                     cells=[wrap_cells(values.get(k,''),n) for k,_,n in cols_spec]
@@ -367,7 +378,8 @@ class AdminWorkspace:
                         fragments=[(style,prefix)]
                         for (k,_,n),parts in zip(cols_spec,cells):
                             t=pad(parts[line_index] if line_index<len(parts) else '',n,'right' if k in ('estimated_exam_minutes','daily_number') else 'left')
-                            fragments.extend([('class:rule',' │ '),(value_style(values.get(k,'')) or style,t)])
+                            tone=(style or (schedule_status_style(values.get(k,'')) if k=='status' else '')) if self.page.schedule_compact else (value_style(values.get(k,'')) or style)
+                            fragments.extend([('class:rule',' │ '),(tone,t)])
                         bordered(fragments)
                 else:
                     # On narrow screens show all fields in stacked rows instead of clipping status.
@@ -383,7 +395,9 @@ class AdminWorkspace:
                     centered('Kolom lain tersedia pada rincian.','class:muted')
             if key in ('back','logout') and i>0:
                 append([('class:rule','─'*group)],group)
-            if isinstance(key,int): # legacy history: wrap full text
+            if self.page.schedule_compact:
+                prefix,title,action_num=menu_label(key,title,action_num)
+            elif isinstance(key,int): # legacy history: wrap full text
                 prefix=''
             elif key in ('back','logout','prev','next') or isinstance(key,tuple) and key[0]=='page':prefix='     '
             else:

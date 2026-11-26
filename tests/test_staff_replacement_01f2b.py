@@ -120,9 +120,9 @@ def test_atomic_rollback_after_all(multi_db,monkeypatch):
     assert not multi_db['writes'];assert set(multi_db['rows'])=={68,69,70}
 
 def test_final_clock_recheck(multi_db,monkeypatch):
-    def late(*a):multi_db['now']=datetime.combine(DAY-timedelta(days=1),time(23,1),WIB);return 3
+    def late(*a):multi_db['now']=datetime.combine(DAY,time(4,1),WIB);return 3
     monkeypatch.setattr(s.availability_repo,'insert_period',late)
-    with pytest.raises(SchedulingRuleError,match='H-8'):apply(confirmed=True)
+    with pytest.raises(SchedulingRuleError,match='satu hari'):apply(confirmed=True)
     assert not multi_db['writes']
 
 @pytest.mark.parametrize('flow',[['back'],['review','best','back'],['review','best','close','best','back']])

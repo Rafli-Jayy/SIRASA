@@ -1,0 +1,955 @@
+diff --git a/app/repositories/routine_publish_repo.py b/app/repositories/routine_publish_repo.py
+index 72af062..1080e24 100644
+--- a/app/repositories/routine_publish_repo.py
++++ b/app/repositories/routine_publish_repo.py
+@@ -9,8 +9,8 @@ def lock_publish(conn):
+     lock_configuration(conn)
+     with conn.cursor() as cur:
+         cur.execute('LOCK TABLE sirasa.operational_day_overrides IN SHARE ROW EXCLUSIVE MODE')
+-        cur.execute('''LOCK TABLE sirasa.doctor_clinic_eligibility, sirasa.clinic_sessions,
+-            sirasa.routine_service_policies, sirasa.routine_service_policy_shifts IN SHARE MODE''')
++        cur.execute('''LOCK TABLE sirasa.doctor_clinic_eligibility, sirasa.clinic_sessions IN SHARE MODE''')
++        cur.execute('LOCK TABLE sirasa.routine_service_policies, sirasa.routine_service_policy_shifts IN SHARE ROW EXCLUSIVE MODE')
+         cur.execute('LOCK TABLE sirasa.scheduling_periods, sirasa.daily_shifts IN SHARE ROW EXCLUSIVE MODE')
+ 
+ 
+diff --git a/app/services/daily_shift_identity.py b/app/services/daily_shift_identity.py
+index 618062c..a19ac54 100644
+--- a/app/services/daily_shift_identity.py
++++ b/app/services/daily_shift_identity.py
+@@ -124,7 +124,7 @@ def plan_appended_indices(existing: Iterable[DailyShift], new: Iterable[DailyShi
+     New rows are in-memory proposals with distinct positive IDs (not DB insert
+     instructions). Caller maps these proposal IDs to inserted rows and inserts
+     already indexed in a PUBLISHED period. Use the max including closed rows.
+-    This planner does not authorize a time/date change or validate H-8.
++    This planner does not authorize a time/date change or validate 3 jam sebelum shift.
+     """
+     old, additions = tuple(existing), tuple(new)
+     ordered = _snapshot(old + additions)
+diff --git a/app/services/routine_policy_service.py b/app/services/routine_policy_service.py
+index 34fc3bb..4a9c9a0 100644
+--- a/app/services/routine_policy_service.py
++++ b/app/services/routine_policy_service.py
+@@ -86,11 +86,17 @@ def save(session, expected, *, confirmed=False):
+         actual = _prepare(conn, session, expected.effective_from, selection)
+         if actual != expected:
+             raise RoutinePolicyError('Master atau versi pengaturan berubah. Buat preview baru.')
+-        policy_id = repo.insert_version(conn, actual.effective_from, session.user_id)
+-        for row in actual.rows:
+-            repo.insert_selection(conn, policy_id, row)
+-        repo.seal(conn, policy_id)
+-        config_repo.audit(conn, session.user_id, 'CREATE', 'routine_service_policies', policy_id,
+-                          'ROUTINE-002B: konfigurasi hari dan shift rutin disegel')
++        policy_id = insert_prepared(conn, session, actual)
+         pub.notify_admin(conn)
+     return policy_id
++
++
++def insert_prepared(conn, session, actual):
++    """Caller must hold policy write locks and revalidate the approved preview."""
++    policy_id = repo.insert_version(conn, actual.effective_from, session.user_id)
++    for row in actual.rows:
++        repo.insert_selection(conn, policy_id, row)
++    repo.seal(conn, policy_id)
++    config_repo.audit(conn, session.user_id, 'CREATE', 'routine_service_policies', policy_id,
++                      'Konfigurasi hari dan shift rutin disegel')
++    return policy_id
+diff --git a/app/services/routine_publish_service.py b/app/services/routine_publish_service.py
+index a7238ec..39148b8 100644
+--- a/app/services/routine_publish_service.py
++++ b/app/services/routine_publish_service.py
+@@ -15,6 +15,7 @@ from ..repositories import scheduling_publication_repo as writer
+ from ..utils.permissions import require_role
+ from . import scheduling_management_service as management
+ from . import routine_allocation_service as auto
++from . import routine_policy_service as policy_service
+ from .routine_schedule_service import RoutineShift, build_routine
+ from .scheduling_rules import WIB, ShiftWindow, validate_normal_change, week_bounds
+ 
+@@ -28,6 +29,7 @@ class Request:
+     days: tuple[date, ...]
+     # Exact date + master IDs. Explicit temporary configuration takes priority.
+     temporary: tuple[tuple[date, tuple[int, ...]], ...] = ()
++    policy: policy_service.PolicyPreview | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -58,7 +60,9 @@ def normalize(request):
+         if d not in days or d in temp or any(type(i) is not int or i<=0 for i in ids) or len(set(ids))!=len(ids):
+             raise FlowError('Pilihan shift sementara tidak valid.')
+         temp[d]=tuple(sorted(ids))
+-    return Request(days,tuple(sorted(temp.items())))
++    if request.policy is not None and not isinstance(request.policy, policy_service.PolicyPreview):
++        raise FlowError("Pengaturan mingguan tidak valid.")
++    return Request(days,tuple(sorted(temp.items())),request.policy)
+ 
+ 
+ def proposed(day):
+@@ -80,7 +84,7 @@ def reconcile_legacy(plans, weekly):
+             wanted={(day.day,s.shift_id,f.role,f.location_id) for s,f in proposed(day)}
+             keys=[legacy_key(r,day.day) for r in rows]
+             if len(set(keys))!=len(keys) or any(r['needed']!=1 or k not in wanted for r,k in zip(rows,keys)):
+-                day=replace(day,state='PERLU DIKELOLA',notes=day.notes+('Kebutuhan lama tidak cocok dengan usulan. Tidak disimpan; tinjau melalui pengaturan penugasan lama.',))
++                day=replace(day,state='PERLU DIKELOLA',notes=day.notes+('Jadwal lama pada tanggal ini tidak cocok dengan usulan. Tidak ada perubahan pada tanggal ini.',))
+             else:
+                 legacy.extend((*k,r['id']) for r,k in zip(rows,keys))
+         result.append(day)
+@@ -95,6 +99,16 @@ def _prepare(conn, session, request):
+     masters=inputs.shifts(conn)
+     versions=tuple((v['effective_from'],tuple(RoutineShift(r['weekday'],r['shift_id'],r['name'],r['start_time'],r['end_time'])
+         for r in policies.selections(conn,v['id']))) for v in policies.versions(conn) if v['effective_from']<=request.days[-1])
++    if request.policy is not None:
++        selection = {}
++        for row in request.policy.rows:
++            selection.setdefault(row.weekday, []).append(row.shift_id)
++        actual_policy = policy_service._prepare(conn, session, request.policy.effective_from, selection)
++        if actual_policy != request.policy:
++            raise FlowError('Pengaturan mingguan berubah. Periksa ulang sebelum menyimpan.')
++        # The approved new default applies only from its effective date. Explicit
++        # temporary date choices remain authoritative for this request.
++        versions += ((actual_policy.effective_from, actual_policy.rows),)
+     # Build an exact-date version for each requested date, not a persistent policy.
+     temporary=dict(request.temporary); effective=[]
+     for d in request.days:
+@@ -172,6 +186,8 @@ def publish(session, expected, *, confirmed=False):
+                         cfg.audit(conn,session.user_id,'CREATE','operational_day_overrides',oid,'FLOW-004: kebutuhan hasil alokasi otomatis')
+                     aid=writer.insert_assignment(conn,user_id=f.user_id,day=d.day,shift_id=s.shift_id,role=f.role,location_id=f.location_id,actor_id=session.user_id)
+                     cfg.audit(conn,session.user_id,'CREATE','duty_assignments',aid,'FLOW-004: penugasan otomatis disetujui Admin');assignments.append(aid)
++        if actual.request.policy is not None:
++            policy_service.insert_prepared(conn, session, actual.request.policy)
+         now=gen.database_now(conn)
+         for window in windows: validate_normal_change(now,new=window)
+         writer.notify_admin(conn)
+diff --git a/app/services/routine_schedule_service.py b/app/services/routine_schedule_service.py
+index ca71ed2..4960591 100644
+--- a/app/services/routine_schedule_service.py
++++ b/app/services/routine_schedule_service.py
+@@ -77,7 +77,7 @@ def build_routine(selection: Mapping[int, Iterable[int]], masters: Iterable[dict
+ 
+ 
+ def preview_calendar(week_day: date, routine: Iterable[RoutineShift], *, now: datetime) -> tuple[CalendarRow, ...]:
+-    """Calendar only: H-8 eligibility does NOT imply available staff or publication."""
++    """Calendar only: 3 jam sebelum shift eligibility does NOT imply available staff or publication."""
+     if not isinstance(now, datetime) or now.utcoffset() is None:
+         raise SchedulingRuleError('Waktu acuan harus memiliki timezone.')
+     current = now.astimezone(WIB)
+@@ -90,7 +90,7 @@ def preview_calendar(week_day: date, routine: Iterable[RoutineShift], *, now: da
+         if day < current.date():
+             state = 'LEWAT_TANGGAL'
+         elif current > normal_change_deadline(new=window):
+-            state = 'LEWAT_H8'
++            state = 'LEWAT_H3'
+         else:
+             state = 'CALON_WAKTU'
+         result.append(CalendarRow(day, row, state))
+diff --git a/app/services/scheduling_generator_service.py b/app/services/scheduling_generator_service.py
+index 31111f4..1dfd3d1 100644
+--- a/app/services/scheduling_generator_service.py
++++ b/app/services/scheduling_generator_service.py
+@@ -203,7 +203,7 @@ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
+         try:
+             validate_normal_change(now, new=s.window)
+         except SchedulingRuleError as exc:
+-            finish('LEWAT_H8', str(exc))
++            finish('LEWAT_H3', str(exc))
+             continue
+         eligible = qualified - {e.user_id for e in by_day[s.day]}
+         pending[s.day].append((s, ids, tuple(sorted(eligible))))
+diff --git a/app/services/scheduling_management_service.py b/app/services/scheduling_management_service.py
+index 63ca9b9..7f9ecbc 100644
+--- a/app/services/scheduling_management_service.py
++++ b/app/services/scheduling_management_service.py
+@@ -143,7 +143,7 @@ def move_patterns(session, expected_rows, target_shift_id, *, confirmed=False):
+         for old in expected:
+             if fresh.get(old['id'])!=old or old['shift_id']==target_shift_id:
+                 raise ManagementError('Pola berubah, sudah berlaku, atau shift tujuan sama. Muat ulang.')
+-            # Allow moving legacy invalid hours, but enforce old H-8 as well.
++            # Allow moving legacy invalid hours, but enforce old 3 jam sebelum shift as well.
+             original=next((s for s in data['shifts'] if s['id']==old['shift_id']),None)
+             if original is None: raise ManagementError('Shift lama tidak ditemukan.')
+             new={**old,'shift_id':target_shift_id}
+diff --git a/app/services/scheduling_publication_service.py b/app/services/scheduling_publication_service.py
+index b17c672..0f63624 100644
+--- a/app/services/scheduling_publication_service.py
++++ b/app/services/scheduling_publication_service.py
+@@ -31,7 +31,7 @@ class PublicationResult:
+ def publication_blockers(preview: SchedulePreview) -> tuple[str, ...]:
+     """Tidak menyimpan sebagian slot kurang/bermasalah secara diam-diam."""
+     reasons = []
+-    allowed = {'USULAN', 'TERPENUHI_EXISTING', 'TUTUP', 'LEWAT', 'LEWAT_H8'}
++    allowed = {'USULAN', 'TERPENUHI_EXISTING', 'TUTUP', 'LEWAT', 'LEWAT_H3'}
+     if not any(p.proposed_ids and p.state == 'USULAN' for p in preview.slots):
+         reasons.append('Tidak ada usulan penugasan baru yang dapat disimpan.')
+     if any('di luar kebutuhan efektif' in note for note in preview.notes):
+diff --git a/app/services/scheduling_rules.py b/app/services/scheduling_rules.py
+index 9ecfc95..86a3c7d 100644
+--- a/app/services/scheduling_rules.py
++++ b/app/services/scheduling_rules.py
+@@ -13,7 +13,7 @@ WIB = timezone(timedelta(hours=7), name="WIB")
+ OPEN_TIME = time(7)
+ CLOSE_TIME = time(21, 30)
+ MIN_GAP = timedelta(minutes=30)
+-EDIT_LEAD = timedelta(hours=8)
++EDIT_LEAD = timedelta(hours=3)
+ HOLIDAY_LEAD = timedelta(hours=1)
+ 
+ 
+@@ -109,12 +109,12 @@ def normal_change_deadline(*, old: ShiftWindow | None = None,
+ 
+ def validate_normal_change(now: datetime, *, old: ShiftWindow | None = None,
+                            new: ShiftWindow | None = None) -> None:
+-    """Tepat H-8 diizinkan (asumsi baseline); tidak ada bypass HSC di 01A."""
++    """Tepat 3 jam sebelum shift diizinkan; tidak ada bypass HSC di 01A."""
+     if new is not None:
+         validate_normal_shift(new)
+     deadline = normal_change_deadline(old=old, new=new)
+     if _wib(now) > deadline:
+-        raise SchedulingRuleError("Perubahan normal harus dilakukan paling lambat H-8.")
++        raise SchedulingRuleError(f"Batas perubahan normal: {deadline:%d-%m-%Y %H:%M} WIB (3 jam sebelum shift).")
+ 
+ 
+ def validate_normal_leave(now: datetime, work_date: date) -> None:
+@@ -134,7 +134,7 @@ def week_bounds(day: date) -> tuple[date, date]:
+ def eligible_generation_windows(now: datetime, week_day: date,
+                                 windows: Iterable[ShiftWindow], *,
+                                 holidays: Iterable[date] = ()) -> tuple[ShiftWindow, ...]:
+-    """Filter tanggal/shift dalam minggu yang masih memenuhi H-8.
++    """Filter tanggal/shift dalam minggu yang masih memenuhi 3 jam sebelum shift.
+ 
+     Tidak menggeser jam dan tidak membuat jadwal. Validasi kebutuhan, konflik,
+     publikasi lama, serta availability belum menjadi tanggung jawab filter ini.
+diff --git a/app/ui/admin_schedule_flow_004.py b/app/ui/admin_schedule_flow_004.py
+index d2770be..401acfb 100644
+--- a/app/ui/admin_schedule_flow_004.py
++++ b/app/ui/admin_schedule_flow_004.py
+@@ -1,16 +1,45 @@
+-"""Task-oriented scheduling. Preview -> explicit confirmation -> atomic save."""
++"""UI-FLOW-002: one task, direct selection, optional detail, explicit save."""
+ from datetime import date,timedelta
+ from .admin_workspace import Page,Field
+-from .admin_routine_policy_002b import RoutinePolicyController
++from .admin_routine_policy_002b import RoutinePolicyController, shift_label, day_lines
+ from .admin_routine_allocation_003 import detail_lines
+ from ..services import routine_publish_service as flow
+ from ..services import routine_policy_service as policy
+-from ..services import scheduling_management_service as management
++from ..services.routine_schedule_service import DAYS, build_routine
++from ..services.scheduling_rules import week_bounds
+ 
+ BACK=('back','Kembali')
+ BREAD='Admin / Jadwal & Penugasan / Buat Jadwal Pelayanan'
+ 
+ 
++def period_label(days):
++    return str(days[0]) if len(days)==1 else f'{days[0]} s.d. {days[-1]}'
++
++
++def proposal_summary(plan):
++    """Complete compact review: affected facilities and deadlines are not hidden."""
++    rows=[]
++    labels={'DIPERTAHANKAN':'Jadwal lama dipertahankan','BELUM DIATUR':'Jam pelayanan belum dipilih',
++            'TIDAK ADA SHIFT RUTIN':'Tidak ada pelayanan yang dipilih','LEWAT':'Tanggal sudah berlalu',
++            'PERLU DIKELOLA':'Tidak dapat ditambahkan','PERLU DIPERIKSA':'Jam perlu diperiksa',
++            'BELUM ADA USULAN':'Belum ada penugasan yang sesuai','ADA USULAN':'Usulan baru'}
++    for d in plan.days:
++        rows.append(f'{d.day} · {labels.get(d.state,d.state)}')
++        rows.extend(d.notes)
++        for s in d.shifts:
++            counts={r:sum(f.user_id is not None and f.role==r for f in s.facilities) for r in ('LOKET','POLI','DOKTER')}
++            rows.append(f'  {s.shift.name} {s.shift.start:%H:%M}–{s.shift.end:%H:%M} · '+ ' / '.join(f'{counts[r]} {r.title()}' for r in counts))
++            if s.reason: rows.append(f'  {s.reason}')
++            unavailable={}
++            for f in s.facilities:
++                if f.user_id is None:unavailable.setdefault(f.reason,[]).append(f.name)
++            rows.extend(f'  {", ".join(locations)}: {reason}' for reason,locations in unavailable.items())
++    if plan.request.policy:
++        rows.append(f'Pengaturan mingguan baru mulai {plan.request.policy.effective_from}:')
++        rows.extend(day_lines(plan.request.policy.rows))
++    return rows
++
++
+ class ScheduleFlowController:
+     def __init__(self,parent): self.parent=parent;self.view=parent.view
+ 
+@@ -19,12 +48,16 @@ class ScheduleFlowController:
+ 
+     async def choose(self):
+         while True:
+-            data=await self.parent.call(policy.snapshot)
+-            today=data['today'];day=None
+-            action=await self.view.menu(Page('BUAT JADWAL PELAYANAN',cards=[('PILIH WAKTU PELAYANAN',[
+-                'Sistem memilih fasilitas dan petugas.','Hari dan jam dapat ditentukan langsung di sini. Jadwal lama tidak ditimpa.'])],choices=[
+-                    ('current','01  Sisa Minggu Ini'),('next','02  Minggu Depan'),('both','03  Minggu Ini & Minggu Depan'),('special','04  Tanggal Tertentu'),BACK],breadcrumb=BREAD))
++            today=(await self.parent.call(policy.snapshot))['today']
++            _, sunday=week_bounds(today)
++            action=await self.view.menu(Page('BUAT JADWAL PELAYANAN',cards=[('KAPAN PELAYANAN AKAN DILAKSANAKAN?',[
++                'Pilih periode. Fasilitas dan petugas ditentukan otomatis.'])],choices=[
++                    ('current',f'01 Sisa Minggu Ini · {today:%d/%m}–{sunday:%d/%m/%Y}'),
++                    ('next',f'02 Minggu Depan · {sunday+timedelta(days=1):%d/%m}–{sunday+timedelta(days=7):%d/%m/%Y}'),
++                    ('both',f'03 Minggu Ini & Minggu Depan · {today:%d/%m}–{sunday+timedelta(days=7):%d/%m/%Y}'),
++                    ('special','04 Tanggal Tertentu'),BACK],breadcrumb=BREAD))
+             if action in (None,'back'): return
++            day=None
+             if action=='special':
+                 val=await self.view.form('TANGGAL PELAYANAN',[Field('day','Tanggal YYYY-MM-DD',str(today+timedelta(days=1)))])
+                 if val is None: continue
+@@ -32,62 +65,109 @@ class ScheduleFlowController:
+             days=await self.parent.call(flow.dates,action,day)
+             await self.work(flow.Request(days),special=action=='special')
+ 
+-    async def masters(self):
+-        data=await self.parent.call(policy.snapshot)
+-        if not data['masters']:
+-            action=await self.view.menu(Page('SIAPKAN JAM KERJA',cards=[('BELUM ADA TEMPLATE JAM',['Buat pilihan jam kerja terlebih dahulu.'])],choices=[('add','Kelola / tambah template jam'),BACK],breadcrumb=BREAD))
+-            if action=='add':
+-                await self.parent.shifts()
+-                data=await self.parent.call(policy.snapshot)
+-        return data['masters']
+-
+-    async def configure(self,request,targets):
+-        masters=await self.masters()
+-        if not masters: return None
++    async def adjust_days(self,targets,selected):
++        selected=set(selected)
++        while True:
++            action=await self.view.menu(Page('SESUAIKAN HARI PELAYANAN',cards=[('HARI PELAYANAN',['Enter untuk memilih atau mengecualikan hari.'])],choices=[(d,f"[{'x' if d in selected else ' '}] {DAYS[d.weekday()]}, {d}") for d in targets]+[('all','Pilih semua hari'),('done','Gunakan pilihan ini'),BACK],breadcrumb=BREAD))
++            if action in (None,'back'):return None
++            if action=='done':return selected
++            if action=='all':selected=set(targets)
++            elif action in selected:selected.remove(action)
++            elif action in targets:selected.add(action)
++
++    async def weekly_choice(self,data,masters,chosen,previous):
++        # Optional, explicitly confirm the full seven-day policy, not a partial week.
++        selection={i:set() for i in range(1,8)}
++        if previous:
++            for r in previous.rows:selection[r.weekday].add(r.shift_id)
++        labels={r['id']:r['name'] for r in masters}
+         editor=RoutinePolicyController(self.parent)
+-        initial=await editor.select_shifts(masters,(), 'PILIH SHIFT UNTUK TANGGAL TERPILIH')
+-        if initial is None: return None
+-        selected=dict(request.temporary)
+-        for d in targets: selected[d]=tuple(sorted(initial))
+-        # Batch choice is editable by date before returning; no need to configure
+-        # each date or facility from scratch.
+-        if len(targets)>1:
+-            labels={r['id']:r['name'] for r in masters}
+-            while True:
+-                choices=[(d,f"{d} · "+(', '.join(labels[i] for i in selected[d]) or 'Tidak ada shift')) for d in targets]
+-                action=await self.view.menu(Page('PERIKSA TANGGAL DAN SHIFT',cards=[('JAM KHUSUS',['Pilih tanggal untuk mengubah shift atau kosongkan hari yang tidak digunakan.'])],choices=choices+[('done','Gunakan pengaturan ini'),BACK],breadcrumb=BREAD))
+-                if action in (None,'back'):return None
+-                if action=='done':break
+-                if action in targets:
+-                    value=await editor.select_shifts(masters,selected[action],f'SHIFT · {action}')
+-                    if value is not None:selected[action]=tuple(sorted(value))
+-        return flow.Request(request.days,tuple(sorted(selected.items())))
++        while True:
++            action=await self.view.menu(Page('ATUR JAM PELAYANAN MINGGUAN',cards=[('PILIH POLA SATU MINGGU PENUH',[
++                'Tidak mengubah jadwal yang sudah tersimpan. Pilih hari untuk menyesuaikan shift.'])],choices=[(i,f'{name}: '+(', '.join(labels.get(s,str(s)) for s in sorted(selection[i])) or 'Tutup rutin')) for i,name in enumerate(DAYS,1)]+[
++                ('weekdays','Terapkan shift pilihan ke Senin–Jumat'),('all','Terapkan shift pilihan ke semua hari'),('done','Gunakan pengaturan mingguan'),BACK],breadcrumb=BREAD))
++            if action in (None,'back'):return None
++            if action=='weekdays':
++                for i in range(1,6):selection[i]=set(chosen)
++            elif action=='all':selection={i:set(chosen) for i in range(1,8)}
++            elif action=='done':
++                if not any(selection.values()):
++                    await self.message('PENGATURAN MINGGUAN','Pilih minimal satu shift dalam satu minggu.',error=True);continue
++                earliest=data['today']+timedelta(days=1)
++                if data['versions']:earliest=max(earliest,data['versions'][0]['effective_from']+timedelta(days=1))
++                val=await self.view.form('MULAI BERLAKU',[Field('effective','Tanggal YYYY-MM-DD',str(previous.effective_from if previous else earliest))],notice='Pengaturan baru disimpan hanya bersama jadwal yang disetujui.')
++                if val is None:continue
++                try:return await self.parent.call(policy.preview,date.fromisoformat(val['effective'].strip()),selection)
++                except ValueError as exc:await self.message('PENGATURAN MINGGUAN',str(exc),error=True)
++            elif action in selection:
++                ids=await editor.select_shifts(masters,selection[action],f'SHIFT {DAYS[action-1].upper()}')
++                if ids is not None:selection[action]=ids
++
++    async def configure(self,request,targets,*,initial_plan=None):
++        data=await self.parent.call(policy.snapshot);masters=data['masters']
++        if not masters:
++            # No unsafe early master creation. Inline template creation requires
++            # integration of its persistence with the final confirmation.
++            await self.message('JAM PELAYANAN BELUM TERSEDIA','Belum ada pilihan jam kerja aktif. Pembuatan jam baru di dalam alur ini belum tersedia.',error=True)
++            return None
++        targets=tuple(targets);previous=dict(request.temporary)
++        old={d:previous[d] for d in targets if d in previous}
++        if initial_plan:
++            for d in initial_plan.days:
++                if d.day in targets and d.day not in old and d.state != 'BELUM DIATUR':
++                    old[d.day]=tuple(s.shift.shift_id for s in d.shifts)
++        # Existing different daily choices are preserved until the user explicitly
++        # changes the batch selection. No mandatory day-by-day review.
++        selected={d for d in targets if d not in old or old[d]}
++        chosen=set().union(*(old.values())) if old else set()
++        edited=False;weekly=request.policy is not None;prepared=request.policy;notice=''
++        while True:
++            choices=[(r['id'],f"[{'x' if r['id'] in chosen else ' '}] {shift_label(r)}") for r in masters]
++            choices += [('weekly',f"[{'x' if weekly else ' '}] Gunakan juga sebagai pengaturan mingguan"),('done','Susun jadwal pelayanan'),('days','Sesuaikan hari pelayanan'),BACK]
++            lines=[period_label(targets),f'{len(selected)} dari {len(targets)} tanggal dipilih.', 'Enter untuk centang/hapus shift.',
++                   'Pengaturan mingguan opsional.' if weekly else 'Pilihan hanya berlaku untuk periode ini.']
++            if old and len(set(old.values()))>1 and not edited:lines.append('Pilihan berbeda per tanggal tetap dipertahankan sampai kamu mengubah shift bersama.')
++            action=await self.view.menu(Page('TENTUKAN HARI & JAM PELAYANAN',cards=[('HARI DAN SHIFT PELAYANAN',lines)],choices=choices,notice=notice,error=bool(notice),breadcrumb=BREAD))
++            notice=''
++            if action in (None,'back'):return None
++            if action=='days':
++                value=await self.adjust_days(targets,selected)
++                if value is not None:selected=value
++            elif action=='weekly':
++                weekly=not weekly
++                if not weekly:prepared=None
++            elif action=='done':
++                if not selected or not chosen:
++                    notice='Pilih minimal satu hari dan satu shift pelayanan.';continue
++                batch={d:(tuple(sorted(chosen)) if edited or not old.get(d) else old[d]) if d in selected else () for d in targets}
++                try:
++                    for d,ids in batch.items():
++                        if ids:build_routine({d.isoweekday():ids},masters)
++                except ValueError as exc:notice=str(exc);continue
++                if weekly:
++                    prepared=await self.weekly_choice(data,masters,chosen,prepared)
++                    if prepared is None:continue
++                previous.update(batch)
++                return flow.Request(request.days,tuple(sorted(previous.items())),prepared)
++            elif action in {r['id'] for r in masters}:
++                edited=True
++                if action in chosen:chosen.remove(action)
++                else:chosen.add(action)
+ 
+     async def work(self,request,*,special=False):
+         if special:
+-            # Check existing date before offering new configuration.
+             initial=await self.parent.call(flow.preview,request)
+             if initial.days[0].state=='DIPERTAHANKAN':
+                 await self.show_existing(initial.days[0]);return
+-            request=await self.configure(request,request.days)
+-            if request is None: return
++            request=await self.configure(request,request.days,initial_plan=initial)
++            if request is None:return
+         while True:
+             plan=await self.parent.call(flow.preview,request)
+             missing=tuple(d.day for d in plan.days if d.state=='BELUM DIATUR')
+             if missing:
+-                action=await self.view.menu(Page('TENTUKAN HARI DAN JAM BUKA',cards=[('BELUM ADA JAM RUTIN UNTUK SEBAGIAN TANGGAL',[
+-                    f'{len(missing)} tanggal belum memiliki pengaturan.', 'Pilih jam khusus tanggal ini atau simpan pengaturan rutin untuk minggu berikutnya.'])],choices=[
+-                        ('temporary','Tentukan jam khusus tanggal yang belum diatur'),('routine','Atur hari & jam buka rutin sekarang'),('skip','Lanjut hanya tanggal yang sudah diatur'),BACK],breadcrumb=BREAD))
+-                if action in (None,'back'): return
+-                if action=='temporary':
+-                    changed=await self.configure(request,missing)
+-                    if changed is not None: request=changed
+-                    continue
+-                if action=='routine':
+-                    # Explicit independent save inside existing controller; resume same request.
+-                    editor=RoutinePolicyController(self.parent)
+-                    await editor.edit(await self.parent.call(policy.snapshot))
+-                    continue
++                changed=await self.configure(request,missing)
++                if changed is None:return
++                request=changed;continue
+             outcome=await self.show(plan)
+             if outcome is None:return
+             if outcome=='refresh':continue
+@@ -97,54 +177,70 @@ class ScheduleFlowController:
+         from .admin_scheduling_monitor_01g1 import _slot_lines
+         from ..services import scheduling_monitor_service as monitor
+         report=await self.parent.call(monitor.read_week,d.day)
+-        await self.parent.list_pages(f'JADWAL SUDAH TERSEDIA · {d.day}',list(d.notes)+_slot_lines(report,d.day)+['Jadwal tidak dibuat ulang. Ubah/tambah shift pada tanggal terkelola belum tersedia.'])
++        await self.parent.list_pages(f'JADWAL HARIAN · {d.day}',_slot_lines(report,d.day)+['Jadwal lama dipertahankan. Tambah/ubah shift tersimpan belum tersedia.'])
+ 
+     async def show(self,plan):
+-        index=0;names=dict(plan.names);usable=flow.saveable(plan)
++        usable=flow.saveable(plan);names=dict(plan.names)
++        targets=tuple(d.day for d in plan.days if d.state not in ('DIPERTAHANKAN','LEWAT','PERLU DIKELOLA'))
++        rows=proposal_summary(plan)
++        count=sum(len(flow.proposed(d)) for d in usable)
++        shifts=sum(any(f.user_id is not None for f in s.facilities) for d in usable for s in d.shifts)
+         while True:
+-            choices=[(d.day,f'{d.day} · {d.state}') for d in plan.days[index:index+4]]
+-            if index:choices.append(('prev','Halaman sebelumnya'))
+-            if index+4<len(plan.days):choices.append(('next','Halaman berikutnya'))
+-            if usable: choices.append(('save','Simpan penugasan yang diusulkan'))
+-            choices.extend([('refresh','Muat ulang rancangan'),BACK])
+-            action=await self.view.menu(Page('PERIKSA RANCANGAN JADWAL',cards=[('BELUM DISIMPAN',[
+-                f'{plan.days[0].day} s.d. {plan.days[-1].day} · {len(usable)} tanggal dapat disimpan',
+-                'Tanggal lama dipertahankan. Pilih tanggal untuk rincian / sesuaikan jam.',
+-                'Simpan hanya tanggal yang dapat dialokasikan; periode tetap DRAFT.'])],choices=choices,breadcrumb=BREAD))
++            choices=([('save','Simpan jadwal pelayanan')] if usable else [])+[('detail','Lihat rincian petugas')]+([('edit','Sesuaikan hari & shift')] if targets else [])+[('back','Batal')]
++            action=await self.view.menu(Page('PERIKSA JADWAL PELAYANAN',cards=[('RINGKASAN',[period_label(plan.request.days),f'{len(usable)} hari · {shifts} shift · {count} penugasan baru','Jadwal lama tetap dipertahankan.']),('RANCANGAN PER TANGGAL',rows)],choices=choices,breadcrumb=BREAD))
+             if action in (None,'back'):return None
+-            if action=='refresh':return 'refresh'
+-            if action=='prev':index-=4;continue
+-            if action=='next':index+=4;continue
+-            if action=='save':
+-                rows=[]
+-                for d in plan.days:
+-                    rows.append(f'{d.day} · {d.state}')
+-                    if d.shifts: rows.extend(detail_lines(d,names))
+-                    else: rows.extend(d.notes)
+-                if not await self.parent.list_pages('PERIKSA SELURUH DAMPAK',rows,review=True,review_label='Lanjut ke konfirmasi penyimpanan'): continue
+-                count=sum(len(flow.proposed(d)) for d in usable)
+-                if not await self.parent.confirm('SIMPAN PENUGASAN',[f'{len(usable)} tanggal · {count} penugasan baru.',
+-                    f'{len(plan.days)-len(usable)} tanggal lain tidak disimpan.', 'Fasilitas tanpa alokasi tidak dibuka; periode masih DRAFT.', 'Tidak mengubah jadwal lama atau membuka kesiapan dokter.']):continue
+-                try:
+-                    result=await self.parent.call(flow.publish,plan,confirmed=True)
+-                except ValueError as exc:
+-                    await self.message('BELUM TERSIMPAN',str(exc),error=True);return 'refresh'
+-                await self.message('PENUGASAN TERSIMPAN',f'{len(result.assignment_ids)} penugasan · {len(result.daily_ids)} shift harian berhasil disimpan.',success=True)
+-                # Show persisted data directly; refresh before any further write.
+-                while True:
+-                    selected=await self.view.menu(Page('JADWAL TERSIMPAN',cards=[('BERHASIL',[f'{len(result.assignment_ids)} penugasan tersimpan. Pilih tanggal untuk melihat hasil.'])],choices=[(d,str(d)) for d in result.dates]+[('refresh','Kembali ke rancangan periode'),BACK],breadcrumb=BREAD))
+-                    if selected in (None,'back'):return None
+-                    if selected=='refresh':return 'refresh'
+-                    await self.show_existing(next(d for d in plan.days if d.day==selected))
+-            d=next((x for x in plan.days if x.day==action),None)
+-            if d is None:continue
+-            if d.state=='DIPERTAHANKAN':
+-                await self.show_existing(d);continue
+-            await self.parent.list_pages(f'RANCANGAN · {d.day}',detail_lines(d,names))
+-            act=await self.view.menu(Page('SESUAIKAN TANGGAL',cards=[('TANGGAL',[str(d.day),'Jam khusus hanya mengubah rancangan tanggal ini.'])],choices=[('edit','Pilih ulang shift tanggal ini'),BACK],breadcrumb=BREAD))
+-            if act=='edit':
+-                changed=await self.configure(plan.request,(d.day,))
++            if action=='detail':
++                # Optional, not a prerequisite of save.
++                day=await self.view.menu(Page('RINCIAN PETUGAS',choices=[(d.day,str(d.day)) for d in plan.days]+[BACK],breadcrumb=BREAD))
++                d=next((d for d in plan.days if d.day==day),None)
++                if d:await self.parent.list_pages(f'RINCIAN · {d.day}',detail_lines(d,names))
++            elif action=='edit':
++                changed=await self.configure(plan.request,targets,initial_plan=plan)
+                 if changed is not None:return changed
++            elif action=='save' and usable:
++                confirm_lines=[f'{len(usable)} hari · {shifts} shift · {count} penugasan baru.',f'{len(plan.days)-len(usable)} tanggal lain tidak disimpan.', 'Jadwal lama tetap dipertahankan.']
++                # The preview already contains every date and affected location.
++                # Repeat only essential consequences at confirmation.
++                unallocated=sum(f.user_id is None for d in usable for s in d.shifts for f in s.facilities)
++                unavailable_shifts=sum(not any(f.user_id is not None for f in s.facilities) for d in plan.days for s in d.shifts)
++                if unallocated:confirm_lines.append(f'{unallocated} fasilitas pada shift yang diusulkan tidak dialokasikan; tidak dibuka.')
++                if unavailable_shifts:confirm_lines.append(f'{unavailable_shifts} shift tanpa penugasan tidak disimpan.')
++                if plan.request.policy:
++                    confirm_lines.append(f'Pengaturan mingguan baru mulai {plan.request.policy.effective_from}.')
++                    confirm_lines.extend(day_lines(plan.request.policy.rows))
++                else:confirm_lines.append('Pengaturan mingguan tidak berubah.')
++                confirmed=await self.view.menu(Page('KONFIRMASI JADWAL PELAYANAN',cards=[('PERIKSA PERUBAHAN',confirm_lines)],choices=[('confirm','Simpan jadwal'),('back','Kembali ke rancangan')],breadcrumb=BREAD))
++                if confirmed!='confirm':continue
++                try:result=await self.parent.call(flow.publish,plan,confirmed=True)
++                except ValueError as exc:
++                    await self.message('BELUM TERSIMPAN',str(exc),error=True)
++                    # A changed policy cannot be silently discarded or saved.
++                    if plan.request.policy:
++                        try:await self.parent.call(flow.preview,plan.request)
++                        except ValueError:
++                            return await self.configure(plan.request,targets,initial_plan=plan)
++                    return 'refresh'
++                await self.show_saved(plan,result);return None
++
++    async def show_saved(self,plan,result):
++        # Reload persisted records, not the preview. No separate success dialog.
++        from ..services import scheduling_monitor_service as monitor
++        from .admin_scheduling_monitor_01g1 import _slot_lines
++        while True:
++            reports={}
++            for d in plan.request.days:
++                begin=week_bounds(d)[0]
++                if begin not in reports:reports[begin]=await self.parent.call(monitor.read_week,d)
++            choices=[]
++            for d in plan.request.days:
++                report=reports[week_bounds(d)[0]]
++                ids={s.slot.shift_id for s in report.slots_on(d) if s.existing_ids}
++                ids.update(e.shift_id for e in report.outside if e.window.work_date==d)
++                choices.append((d,f'{DAYS[d.weekday()]}, {d} · {len(ids)} shift terjadwal' if ids else f'{DAYS[d.weekday()]}, {d} · Belum terjadwal'))
++            action=await self.view.menu(Page('JADWAL PELAYANAN',cards=[('JADWAL BERHASIL DISIMPAN',[period_label(plan.request.days),f'{len(result.dates)} hari · {len(result.daily_ids)} shift · {len(result.assignment_ids)} penugasan baru','Pilih tanggal untuk melihat jadwal tersimpan.'])],choices=choices+[BACK],breadcrumb=BREAD))
++            if action in (None,'back'):return
++            if action in plan.request.days:
++                await self.parent.list_pages(f'JADWAL HARIAN · {action}',_slot_lines(reports[week_bounds(action)[0]],action))
+ 
+ 
+ class ScheduleCalendarController:
+diff --git a/app/ui/admin_staff_availability_01f1.py b/app/ui/admin_staff_availability_01f1.py
+index da1d502..5befce3 100644
+--- a/app/ui/admin_staff_availability_01f1.py
++++ b/app/ui/admin_staff_availability_01f1.py
+@@ -93,7 +93,7 @@ class StaffAvailabilityController:
+                  f'Penugasan #{plan.assignment_id} · {plan.leave.start} s.d. {plan.leave.end} WIB',
+                  f'Alasan: {reason}']
+         if emergency_plan is not None:
+-            details.append('DARURAT HARI INI · H-1/H-8 dikecualikan; wajib sebelum shift.')
++            details.append('DARURAT HARI INI · H-1/3 jam sebelum shift dikecualikan; wajib sebelum shift.')
+         choices=[BACK]
+         if plan.candidates:
+             best=plan.candidates[0]
+diff --git a/tests/test_routine_allocation_003.py b/tests/test_routine_allocation_003.py
+index 105446a..cbf9398 100644
+--- a/tests/test_routine_allocation_003.py
++++ b/tests/test_routine_allocation_003.py
+@@ -90,10 +90,10 @@ def test_master_snapshot_change():
+     m=fixture()['masters'];m[0]['end_time']=time(11)
+     assert plan(masters=m)[0].state=='PERLU DIPERIKSA'
+ 
+-def test_h8():
+-    p=plan(now=datetime(2026,11,30,0,tzinfo=WIB))[0];assert not chosen(p) and 'H-8' in p.shifts[0].reason
++def test_h3():
++    p=plan(now=datetime(2026,11,30,4,1,tzinfo=WIB))[0];assert not chosen(p) and '3 jam sebelum shift' in p.shifts[0].reason
+ 
+-def test_exact_h8(): assert chosen(plan(now=datetime(2026,11,29,23,tzinfo=WIB))[0])
++def test_exact_h3(): assert chosen(plan(now=datetime(2026,11,30,4,tzinfo=WIB))[0])
+ 
+ def test_gap():
+     m=fixture()['masters'];m[1]['start_time']=time(12)
+diff --git a/tests/test_routine_publish_004.py b/tests/test_routine_publish_004.py
+index 49467ee..3231028 100644
+--- a/tests/test_routine_publish_004.py
++++ b/tests/test_routine_publish_004.py
+@@ -150,8 +150,8 @@ def test_rollback_on_writer_failure(db):
+     assert calls[-1]==('rollback',) and ('notify',) not in calls
+ 
+ 
+-def test_h8_expired(db):
+-    _,s,_=db;s['now']=datetime.combine(DAY,time(0),tzinfo=WIB)
++def test_h3_expired(db):
++    _,s,_=db;s['now']=datetime.combine(DAY,time(4,1),tzinfo=WIB)
+     assert not f.saveable(preview(DAY))
+ 
+ 
+@@ -187,9 +187,9 @@ def ui004(monkeypatch):
+     for name in modules:sys.modules.pop(name,None)
+ 
+ 
+-def test_ui_missing_config_inline_then_cancel(ui004,db,monkeypatch):
++def test_ui_missing_config_inline_then_cancel(ui004,db):
+     import asyncio
+-    actions=iter(['temporary','back']);pages=[];calls=[]
++    actions=iter([1,'done','back']);pages=[];calls=[]
+     class View:
+         async def menu(self,p):pages.append(p);return next(actions)
+     class Parent:
+@@ -197,45 +197,39 @@ def test_ui_missing_config_inline_then_cancel(ui004,db,monkeypatch):
+         async def call(self,fn,*args,**kwargs):
+             calls.append(fn);return fn(ADMIN,*args,**kwargs)
+     controller=ui004.ScheduleFlowController(Parent())
+-    async def config(req,targets):
+-        assert targets==(DAY,);return request(DAY)
+-    monkeypatch.setattr(controller,'configure',config)
+-    asyncio.run(controller.work(f.Request((DAY,))))
+-    assert pages[0].title=='TENTUKAN HARI DAN JAM BUKA'
+-    assert any(k=='save' for k,_ in pages[1].choices)
++    asyncio.run(controller.work(f.Request((DAY,DAY+timedelta(days=1)))))
++    assert pages[0].title=='TENTUKAN HARI & JAM PELAYANAN'
++    assert '2 dari 2 tanggal dipilih.' in pages[0].cards[0][1]
++    assert pages[-1].title=='PERIKSA JADWAL PELAYANAN'
++    assert '2 hari' in pages[-1].cards[0][1][1]
+     assert f.publish not in calls
+ 
+ 
+-def test_ui_save_confirmed_and_show_saved(ui004,db):
++def test_ui_save_confirmed_and_show_saved(ui004,db,monkeypatch):
+     import asyncio
+-    actions=iter(['save','back']);pages=[];calls=[];messages=[]
++    from app.services import scheduling_monitor_service as monitor
++    actions=iter(['save','confirm','back']);pages=[];calls=[]
++    monkeypatch.setattr(monitor,'read_week',lambda *a:SimpleNamespace(slots_on=lambda d:(),outside=()))
+     class View:
+         async def menu(self,p):pages.append(p);return next(actions)
+     class Parent:
+         view=View()
+         async def call(self,fn,*args,**kwargs):
+             calls.append(fn);return fn(ADMIN,*args,**kwargs)
+-        async def list_pages(self,*a,**kw):return True
+-        async def confirm(self,*a):return True
+-        parent=SimpleNamespace()
+-    async def message(*a,**kw):messages.append(a)
+-    parent=Parent();parent.parent.message=message
+-    controller=ui004.ScheduleFlowController(parent)
+-    asyncio.run(controller.show(preview(DAY)))
+-    assert calls==[f.publish] and messages[0][0]=='PENUGASAN TERSIMPAN'
+-    assert pages[-1].title=='JADWAL TERSIMPAN'
++    asyncio.run(ui004.ScheduleFlowController(Parent()).show(preview(DAY)))
++    assert calls==[f.publish,monitor.read_week]
++    assert [p.title for p in pages]==['PERIKSA JADWAL PELAYANAN','KONFIRMASI JADWAL PELAYANAN','JADWAL PELAYANAN']
++    assert pages[-1].cards[0][0]=='JADWAL BERHASIL DISIMPAN'
+ 
+ 
+ def test_ui_declined_confirmation_no_write(ui004,db):
+     import asyncio
+-    actions=iter(['save','back']);calls=[]
++    actions=iter(['save','back','back']);calls=[]
+     class View:
+         async def menu(self,p):return next(actions)
+     class Parent:
+         view=View()
+         async def call(self,fn,*args,**kw):calls.append(fn)
+-        async def list_pages(self,*a,**kw):return True
+-        async def confirm(self,*a):return False
+     asyncio.run(ui004.ScheduleFlowController(Parent()).show(preview(DAY)))
+     assert not calls
+ 
+diff --git a/tests/test_routine_schedule_001.py b/tests/test_routine_schedule_001.py
+index c60f482..89c67f7 100644
+--- a/tests/test_routine_schedule_001.py
++++ b/tests/test_routine_schedule_001.py
+@@ -41,11 +41,11 @@ def test_master_duplicate():
+ 
+ def test_preview_boundary():
+     routine=build_routine({4:[1,3]},demo_masters())
+-    now=datetime(2026,11,25,23,tzinfo=WIB)
++    now=datetime(2026,11,26,4,tzinfo=WIB)
+     rows=preview_calendar(date(2026,11,26),routine,now=now)
+     assert [r.state for r in rows]==['CALON_WAKTU','CALON_WAKTU']
+-    later=datetime(2026,11,25,23,1,tzinfo=WIB)
+-    assert [r.state for r in preview_calendar(date(2026,11,26),routine,now=later)]==['LEWAT_H8','CALON_WAKTU']
++    later=datetime(2026,11,26,4,1,tzinfo=WIB)
++    assert [r.state for r in preview_calendar(date(2026,11,26),routine,now=later)]==['LEWAT_H3','CALON_WAKTU']
+ 
+ 
+ def test_past_and_next_week():
+diff --git a/tests/test_scheduling_generator_01c.py b/tests/test_scheduling_generator_01c.py
+index 59e9d71..5783e2f 100644
+--- a/tests/test_scheduling_generator_01c.py
++++ b/tests/test_scheduling_generator_01c.py
+@@ -68,15 +68,15 @@ def test_blocked_input_preserved():
+     assert p.state == 'TERBLOKIR' and p.reasons == ('Shift di luar batas',)
+ 
+ 
+-def test_h8_exact_boundary():
++def test_h3_exact_boundary():
+     s = slot()
+-    assert run(s, now=s.window.starts_at-timedelta(hours=8)).slots[0].state == 'USULAN'
+-    assert run(s, now=s.window.starts_at-timedelta(hours=8)+timedelta(seconds=1)).slots[0].state == 'LEWAT_H8'
++    assert run(s, now=s.window.starts_at-timedelta(hours=3)).slots[0].state == 'USULAN'
++    assert run(s, now=s.window.starts_at-timedelta(hours=3)+timedelta(seconds=1)).slots[0].state == 'LEWAT_H3'
+ 
+ 
+ def test_today_and_past_dates():
+-    p = run(slot(), slot(day=MON+timedelta(days=1)), now=datetime(2026,12,1,0,tzinfo=WIB))
+-    assert [x.state for x in p.slots] == ['LEWAT','LEWAT_H8']
++    p = run(slot(), slot(day=MON+timedelta(days=1)), now=datetime(2026,12,1,4,1,tzinfo=WIB))
++    assert [x.state for x in p.slots] == ['LEWAT','LEWAT_H3']
+ 
+ 
+ @pytest.mark.parametrize('start', [time(11), time(12), time(12,29)])
+@@ -89,7 +89,7 @@ def test_same_shift_multiple_locations_allowed():
+     assert all(x.state == 'USULAN' for x in run(slot(), slot(loc=2)).slots)
+ 
+ 
+-def test_existing_full_unchanged_even_after_h8():
++def test_existing_full_unchanged_even_after_h3():
+     s = slot()
+     p, = run(s, now=datetime(2026,11,30,8,tzinfo=WIB), existing=[duty(s,2)]).slots
+     assert p.state == 'TERPENUHI_EXISTING' and p.existing_ids == (2,) and not p.proposed_ids
+diff --git a/tests/test_scheduling_management_01d2.py b/tests/test_scheduling_management_01d2.py
+index 99b9cd7..9427d12 100644
+--- a/tests/test_scheduling_management_01d2.py
++++ b/tests/test_scheduling_management_01d2.py
+@@ -89,8 +89,8 @@ def test_dependencies(db):
+     assert not db['writes']
+ 
+ 
+-def test_old_h8(db):
+-    db['now']=datetime(2026,11,29,17,tzinfo=WIB)
++def test_old_h3(db):
++    db['now']=datetime(2026,11,29,21,1,tzinfo=WIB)
+     with pytest.raises(SchedulingRuleError): m.move_patterns(ADMIN,[OLD],1,confirmed=True)
+     assert not db['writes']
+ 
+diff --git a/tests/test_scheduling_publication_01d1.py b/tests/test_scheduling_publication_01d1.py
+index e95c270..933969d 100644
+--- a/tests/test_scheduling_publication_01d1.py
++++ b/tests/test_scheduling_publication_01d1.py
+@@ -94,7 +94,7 @@ def test_atomic_sequence(pipeline):
+ 
+ def test_deadline_crossed_no_success(pipeline,monkeypatch):
+     conn,plan,events=pipeline
+-    times=iter([NOW,NOW,NOW,plan.slots[0].slot.window.starts_at-timedelta(hours=7)])
++    times=iter([NOW,NOW,NOW,plan.slots[0].slot.window.starts_at-timedelta(hours=2)])
+     monkeypatch.setattr(svc.generator_repo,'database_now',lambda c: next(times))
+     with pytest.raises(SchedulingRuleError): svc._publish_on_connection(conn,ADMIN,plan)
+ 
+diff --git a/tests/test_scheduling_rules_01a.py b/tests/test_scheduling_rules_01a.py
+index 0619ed5..8d41769 100644
+--- a/tests/test_scheduling_rules_01a.py
++++ b/tests/test_scheduling_rules_01a.py
+@@ -62,15 +62,15 @@ def test_other_day_not_counted_as_extra_shift():
+     rules.validate_staff_assignment(shift(), [shift(day=DAY - timedelta(days=1))])
+ 
+ 
+-def test_h8_at_boundary_crossing_midnight():
+-    cutoff = at(23, day=DAY - timedelta(days=1))
++def test_h3_at_boundary():
++    cutoff = at(4)
+     assert rules.normal_change_deadline(new=shift()) == cutoff
+     rules.validate_normal_change(cutoff, new=shift())
+     with pytest.raises(rules.SchedulingRuleError):
+         rules.validate_normal_change(cutoff + timedelta(microseconds=1), new=shift())
+ 
+ 
+-def test_h8_edit_uses_earliest_old_new_and_close_old():
++def test_h3_edit_uses_earliest_old_new_and_close_old():
+     early, late = shift(), shift(17, 21)
+     cutoff = rules.normal_change_deadline(new=early)
+     assert rules.normal_change_deadline(old=late, new=early) == cutoff
+diff --git a/tests/test_scheduling_wizard_001.py b/tests/test_scheduling_wizard_001.py
+index 183e6dd..a2f10a0 100644
+--- a/tests/test_scheduling_wizard_001.py
++++ b/tests/test_scheduling_wizard_001.py
+@@ -102,16 +102,16 @@ def test_non_admin(db):
+     with pytest.raises(AccessDenied): w.preview(SimpleNamespace(role='LOKET',user_id=3),DAY,4,SELECTED)
+ 
+ 
+-def test_h8(db):
++def test_legacy_wizard_requires_future_date(db):
+     db['now']=datetime(2026,11,26,10,tzinfo=WIB)
+     with pytest.raises(w.WizardError): preview()
+ 
+ 
+-def test_deadline_crosses_before_future_day(db):
+-    # 07:00 shift on tomorrow is already within H8 at 23:01 tonight.
++def test_previous_evening_allowed(db):
++    # 07:00 tomorrow is still eligible at 23:01 tonight.
+     db['shifts'][0].update(start_time=time(7),end_time=time(12))
+     db['now']=datetime(2026,11,25,23,1,tzinfo=WIB)
+-    with pytest.raises(SchedulingRuleError): preview()
++    assert preview().plan.slots
+ 
+ 
+ def test_invalid_existing_need(db):
+diff --git a/tests/test_staff_replacement_01f2a.py b/tests/test_staff_replacement_01f2a.py
+index a458cde..8d98c41 100644
+--- a/tests/test_staff_replacement_01f2a.py
++++ b/tests/test_staff_replacement_01f2a.py
+@@ -86,9 +86,9 @@ def test_overlap(db):
+     db['overlap']=[1]
+     with pytest.raises(s.leave.AvailabilityError,match='bertumpang'):preview()
+ 
+-def test_h8(db):
++def test_previous_evening_allowed(db):
+     db['now']=datetime(2026,12,6,23,1,tzinfo=WIB)
+-    with pytest.raises(SchedulingRuleError,match='H-8'):preview()
++    assert preview().candidates
+ 
+ def test_h1(db):
+     db['now']=START.replace(tzinfo=WIB)
+diff --git a/tests/test_staff_replacement_01f2b.py b/tests/test_staff_replacement_01f2b.py
+index de3dabd..8f3f1fc 100644
+--- a/tests/test_staff_replacement_01f2b.py
++++ b/tests/test_staff_replacement_01f2b.py
+@@ -120,9 +120,9 @@ def test_atomic_rollback_after_all(multi_db,monkeypatch):
+     assert not multi_db['writes'];assert set(multi_db['rows'])=={68,69,70}
+ 
+ def test_final_clock_recheck(multi_db,monkeypatch):
+-    def late(*a):multi_db['now']=datetime.combine(DAY-timedelta(days=1),time(23,1),WIB);return 3
++    def late(*a):multi_db['now']=datetime.combine(DAY,time(4,1),WIB);return 3
+     monkeypatch.setattr(s.availability_repo,'insert_period',late)
+-    with pytest.raises(SchedulingRuleError,match='H-8'):apply(confirmed=True)
++    with pytest.raises(SchedulingRuleError,match='satu hari'):apply(confirmed=True)
+     assert not multi_db['writes']
+ 
+ @pytest.mark.parametrize('flow',[['back'],['review','best','back'],['review','best','close','best','back']])
+diff --git a/tests/test_ui_flow_002.py b/tests/test_ui_flow_002.py
+new file mode 100644
+index 0000000..e1ff59d
+--- /dev/null
++++ b/tests/test_ui_flow_002.py
+@@ -0,0 +1,93 @@
++"""Acceptance slices for UI-FLOW-002A; fake terminal and transactional mocks."""
++import asyncio
++from datetime import timedelta
++from types import SimpleNamespace
++import pytest
++from test_routine_publish_004 import db, ui004, f, request, preview, DAY, ADMIN
++from app.services import routine_policy_service as policy
++
++
++def controller(ui004, actions):
++    pages=[];calls=[];actions=iter(actions)
++    class View:
++        async def menu(self,page):
++            pages.append(page)
++            key=next(actions)
++            assert key in dict(page.choices), (key,page.title)
++            return key
++        async def form(self,*args,**kwargs):
++            return {'effective':str(DAY+timedelta(days=7))}
++    class Parent:
++        view=View()
++        async def call(self,fn,*args,**kwargs):
++            calls.append(fn);return fn(ADMIN,*args,**kwargs)
++    return ui004.ScheduleFlowController(Parent()),pages,calls
++
++
++def test_existing_policy_direct_preview(ui004,db):
++    _,state,_=db;state['versions']=[dict(id=1,effective_from=DAY)]
++    c,pages,calls=controller(ui004,['back'])
++    asyncio.run(c.work(f.Request((DAY,))))
++    assert [p.title for p in pages]==['PERIKSA JADWAL PELAYANAN']
++    assert f.publish not in calls
++
++
++def test_adjust_days_only_on_request(ui004,db):
++    other=DAY+timedelta(days=1)
++    c,pages,calls=controller(ui004,[1,'days',other,'done','done'])
++    r=asyncio.run(c.configure(f.Request((DAY,other)),(DAY,other)))
++    assert dict(r.temporary)=={DAY:(1,),other:()}
++    assert f.publish not in calls
++
++
++def test_batch_no_extra_date_review(ui004,db):
++    days=tuple(DAY+timedelta(days=i) for i in range(7))
++    c,pages,calls=controller(ui004,[1,'done'])
++    r=asyncio.run(c.configure(f.Request(days),days))
++    assert dict(r.temporary)=={d:(1,) for d in days}
++    assert set(p.title for p in pages)=={'TENTUKAN HARI & JAM PELAYANAN'}
++
++
++def test_edit_preserves_different_daily_choices(ui004,db):
++    other=DAY+timedelta(days=1)
++    r=f.Request((DAY,other),((DAY,(1,)),(other,(4,))))
++    c,pages,calls=controller(ui004,['done'])
++    assert asyncio.run(c.configure(r,r.days))==r
++
++
++def test_optional_weekly_cancel_no_mutation(ui004,db):
++    c,pages,calls=controller(ui004,[1,'weekly','done','weekdays','done','back'])
++    asyncio.run(c.work(f.Request((DAY,))))
++    assert policy.preview in calls and policy.save not in calls and f.publish not in calls
++    assert pages[-1].title=='PERIKSA JADWAL PELAYANAN'
++
++
++def test_optional_weekly_same_transaction(db,monkeypatch):
++    _,_,calls=db
++    chosen=policy.preview(ADMIN,DAY+timedelta(days=7),{1:[1]})
++    p=f.preview(ADMIN,f.Request((DAY,),((DAY,(1,)),),chosen))
++    monkeypatch.setattr(policy,'insert_prepared',lambda c,s,p:calls.append(('policy',p)))
++    calls.clear();f.publish(ADMIN,p,confirmed=True)
++    assert calls[-3:]==[('policy',chosen),('notify',),('commit',)]
++    assert sum(c[0]=='begin' for c in calls)==1
++
++
++def test_optional_weekly_rolls_back_on_failure(db,monkeypatch):
++    _,_,calls=db
++    chosen=policy.preview(ADMIN,DAY+timedelta(days=7),{1:[1]})
++    p=f.preview(ADMIN,f.Request((DAY,),((DAY,(1,)),),chosen))
++    def fail(*args):raise RuntimeError('simulated policy failure')
++    monkeypatch.setattr(policy,'insert_prepared',fail)
++    calls.clear()
++    with pytest.raises(RuntimeError):f.publish(ADMIN,p,confirmed=True)
++    assert calls[-1]==('rollback',) and ('notify',) not in calls
++
++
++def test_stale_policy_blocks_assignment(db,monkeypatch):
++    _,state,calls=db
++    chosen=policy.preview(ADMIN,DAY+timedelta(days=7),{1:[1]})
++    p=f.preview(ADMIN,f.Request((DAY,),((DAY,(1,)),),chosen))
++    state['versions']=[dict(id=2,effective_from=chosen.effective_from)]
++    calls.clear()
++    with pytest.raises(ValueError):f.publish(ADMIN,p,confirmed=True)
++    assert calls[-1]==('rollback',) and not any(c[0]=='assignment' for c in calls)
+diff --git a/tools/preview_routine_schedule_001.py b/tools/preview_routine_schedule_001.py
+index df220a1..f58b465 100644
+--- a/tools/preview_routine_schedule_001.py
++++ b/tools/preview_routine_schedule_001.py
+@@ -96,7 +96,7 @@ def main(argv=None):
+         print(f'\nCALON WAKTU PELAYANAN {begin} s.d. {end}')
+         for row in preview_calendar(target, routine, now=now):
+             print(f'{row.day} | {row.shift.name} | {row.shift.start:%H:%M}–{row.shift.end:%H:%M} | {row.state}')
+-        print('Hanya rancangan kalender dan batas H-8; belum memeriksa penugasan, konflik existing atau petugas.')
++        print('Hanya rancangan kalender dan batas 3 jam sebelum shift; belum memeriksa penugasan, konflik existing atau petugas.')
+         print('Tidak ada konfigurasi/jadwal yang disimpan.')
+         return 0
+     except (ValueError, KeyboardInterrupt, EOFError) as exc:

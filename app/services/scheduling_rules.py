@@ -13,7 +13,7 @@ WIB = timezone(timedelta(hours=7), name="WIB")
 OPEN_TIME = time(7)
 CLOSE_TIME = time(21, 30)
 MIN_GAP = timedelta(minutes=30)
-EDIT_LEAD = timedelta(hours=8)
+EDIT_LEAD = timedelta(hours=3)
 HOLIDAY_LEAD = timedelta(hours=1)
 
 
@@ -109,12 +109,12 @@ def normal_change_deadline(*, old: ShiftWindow | None = None,
 
 def validate_normal_change(now: datetime, *, old: ShiftWindow | None = None,
                            new: ShiftWindow | None = None) -> None:
-    """Tepat H-8 diizinkan (asumsi baseline); tidak ada bypass HSC di 01A."""
+    """Tepat 3 jam sebelum shift diizinkan; tidak ada bypass HSC di 01A."""
     if new is not None:
         validate_normal_shift(new)
     deadline = normal_change_deadline(old=old, new=new)
     if _wib(now) > deadline:
-        raise SchedulingRuleError("Perubahan normal harus dilakukan paling lambat H-8.")
+        raise SchedulingRuleError(f"Batas perubahan normal: {deadline:%d-%m-%Y %H:%M} WIB (3 jam sebelum shift).")
 
 
 def validate_normal_leave(now: datetime, work_date: date) -> None:
@@ -134,7 +134,7 @@ def week_bounds(day: date) -> tuple[date, date]:
 def eligible_generation_windows(now: datetime, week_day: date,
                                 windows: Iterable[ShiftWindow], *,
                                 holidays: Iterable[date] = ()) -> tuple[ShiftWindow, ...]:
-    """Filter tanggal/shift dalam minggu yang masih memenuhi H-8.
+    """Filter tanggal/shift dalam minggu yang masih memenuhi 3 jam sebelum shift.
 
     Tidak menggeser jam dan tidak membuat jadwal. Validasi kebutuhan, konflik,
     publikasi lama, serta availability belum menjadi tanggung jawab filter ini.

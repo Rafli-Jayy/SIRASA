@@ -89,8 +89,8 @@ def test_dependencies(db):
     assert not db['writes']
 
 
-def test_old_h8(db):
-    db['now']=datetime(2026,11,29,17,tzinfo=WIB)
+def test_old_h3(db):
+    db['now']=datetime(2026,11,29,21,1,tzinfo=WIB)
     with pytest.raises(SchedulingRuleError): m.move_patterns(ADMIN,[OLD],1,confirmed=True)
     assert not db['writes']
 

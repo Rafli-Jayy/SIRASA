@@ -1,0 +1,44 @@
+--- a/app/services/shift_closure_service.py
++++ b/app/services/shift_closure_service.py
+@@ -8,6 +8,7 @@
+ from ..utils.permissions import require_role
+ from . import scheduling_management_service as management
+ from . import schedule_calendar_service as calendar
++from . import snapshot_reader_compat as compat
+ from .scheduling_rules import WIB, ShiftWindow, validate_normal_shift, validate_normal_change
+ 
+ FIELDS={'LOKET':'counter_id','POLI':'clinic_id','DOKTER':'room_id'}
+@@ -45,7 +46,7 @@
+     return role,row[field]
+ 
+ 
+-def evaluate(*, now, day, daily_id, shifts, duties, weekly, overrides, masters, patient_blockers, reason):
++def evaluate(*, now, day, daily_id, shifts, duties, weekly, overrides, masters, patient_blockers, reason, snapshot_verified=False):
+     if type(day) is not date or type(daily_id) is not int or daily_id<=0:
+         raise ClosureError('Identitas tanggal dan shift tidak valid.')
+     if not isinstance(reason,str) or not 3<=len(reason.strip())<=150 or not reason.isprintable():
+@@ -63,7 +64,7 @@
+     if now.astimezone(WIB).date()>day:
+         raise ClosureError('Tanggal sudah berlalu.')
+     master=next((m for m in masters if m['id']==target.shift_id),None)
+-    if not master or (master['start_time'],master['end_time'])!=(target.start,target.end):
++    if master is None or (not compat.matches_master(target,master) and snapshot_verified is not True):
+         raise ClosureError('Jam master dan snapshot berbeda; integrasi belum terverifikasi.')
+     if any(d['has_attendance'] for d in duties):
+         raise ClosureError('Shift memiliki riwayat check-in. Penutupan normal ditolak.')
+@@ -109,10 +110,13 @@
+     target=next((s for s in shifts if s.daily_id==daily_id),None)
+     if target is None:
+         raise ClosureError('Shift harian tidak ditemukan.')
++    masters=inputs.shifts(conn)
++    master=next((m for m in masters if m['id']==target.shift_id),None)
++    verified=not compat.matches_master(target,master) and compat.verified_snapshot(conn,target,master)
+     return evaluate(now=now,day=day,daily_id=daily_id,shifts=shifts,
+         duties=repo.duties(conn,day,target.shift_id),weekly=inputs.weekly_demands(conn,day,day),
+-        overrides=inputs.day_overrides(conn,day,day),masters=inputs.shifts(conn),
+-        patient_blockers=repo.patient_blockers(conn,day,target.shift_id),reason=reason)
++        overrides=inputs.day_overrides(conn,day,day),masters=masters,
++        patient_blockers=repo.patient_blockers(conn,day,target.shift_id),reason=reason,snapshot_verified=verified)
+ 
+ 
+ def preview(session,day,daily_id,reason):

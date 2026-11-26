@@ -1,0 +1,20 @@
+--- a/app/ui/admin_schedule_flow_004.py
++++ b/app/ui/admin_schedule_flow_004.py
+@@ -397,12 +397,16 @@
+             if s.period_status=='DRAFT':lines.append('Penugasan tersimpan; periode belum terbit resmi.')
+             choices=[('staff','Lihat penugasan petugas')]
+             if day not in dict(report.holidays) and s.daily_id is not None and s.status=='TERBUKA' and report.observed_at<=s.deadline:
++                choices.append(('edit_time','Ubah jam shift'))
+                 choices.append(('close','Tutup shift'))
+-            action=await self.view.menu(Page(f'KELOLA {s.label.upper()}',cards=[('DETAIL SHIFT',lines)],choices=choices+[BACK],notice='Perubahan jam dan fasilitas belum tersedia.',breadcrumb=CAL_BREAD))
++            action=await self.view.menu(Page(f'KELOLA {s.label.upper()}',cards=[('DETAIL SHIFT',lines)],choices=choices+[BACK],breadcrumb=CAL_BREAD))
+             if action in (None,'back'):return
+             if action=='staff':
+                 details=[f"{a['full_name']} · {a['duty_type']} · {a['location']} · {a['status']}" for a in s.assignments]
+                 await self.view.menu(Page('PENUGASAN PETUGAS',cards=[(s.label,details or ['Belum ada petugas.'])],choices=[BACK],breadcrumb=CAL_BREAD))
++            elif action=='edit_time':
++                from .admin_shift_time_edit import edit
++                await edit(self,s,CAL_BREAD)
+             elif action=='close':
+                 await self.close_shift(s)
+ 

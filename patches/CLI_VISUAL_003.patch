@@ -1,0 +1,302 @@
+--- a/app/ui/admin_weekly_grid.py
++++ b/app/ui/admin_weekly_grid.py
+@@ -1,11 +1,12 @@
+-"""Seven-day editor on the existing Admin Application; draft only, no database calls."""
++"""Weekly policy editor: fixed weekdays, dynamic shift rows; draft only."""
+ from dataclasses import dataclass
+ from datetime import date
+ import asyncio
+ 
+ from prompt_toolkit.key_binding import KeyBindings
+-from prompt_toolkit.layout import HSplit, VSplit, Window, Dimension, ScrollablePane
++from prompt_toolkit.layout import HSplit, VSplit, Window, Dimension, ScrollablePane, DynamicContainer
+ from prompt_toolkit.layout.controls import FormattedTextControl
++from prompt_toolkit.layout.containers import HorizontalAlign
+ from prompt_toolkit.widgets import Frame, TextArea, Button
+ from prompt_toolkit.utils import get_cwidth
+ from .admin_schedule_layout import CONTENT_WIDTH
+@@ -21,25 +22,38 @@
+ 
+     def __post_init__(self):
+         self.selection = {i: set(self.selection.get(i, ())) for i in range(1, 8)}
+-        self.batch = set(self.batch)
+         self.ids = tuple(r['id'] for r in self.masters)
+-        self.row = self.col = 0
++        if not self.ids:
++            raise ValueError('Belum ada pilihan jam shift aktif.')
++        # Initial focus only; batch never silently changes the weekly policy.
++        self.row = next((i for i, sid in enumerate(self.ids) if sid in self.batch), 0)
++        self.col = 0
++
++    @property
++    def active(self):
++        return self.masters[self.row]
+ 
+     def move(self, dr=0, dc=0):
+-        self.row = max(0, min(7, self.row + dr))
+-        self.col = max(0, min(len(self.ids)-1, self.col + dc))
++        self.row = max(0, min(len(self.ids)-1, self.row + dr))
++        self.col = max(0, min(6, self.col + dc))
+ 
+     def toggle(self):
+-        chosen = self.batch if self.row == 7 else self.selection[self.row + 1]
+-        sid = self.ids[self.col]
++        chosen = self.selection[self.col + 1]
++        sid = self.ids[self.row]
+         if sid in chosen:
+             chosen.remove(sid)
+         else:
+             chosen.add(sid)
+ 
+     def apply(self, days):
+-        for i in days:
+-            self.selection[i] = set(self.batch)
++        """Replace the selected shift's weekdays, leaving all other shifts intact."""
++        days = set(days)
++        sid = self.ids[self.row]
++        for day, chosen in self.selection.items():
++            if day in days:
++                chosen.add(sid)
++            else:
++                chosen.discard(sid)
+ 
+     def validate(self, effective, earliest):
+         try:
+@@ -52,45 +66,63 @@
+         return starts, {i: set(s) for i, s in self.selection.items()}
+ 
+ 
++def plain(value):
++    return ''.join(ch for ch in str(value) if ch.isprintable())
++
++
+ def fit(value, width):
+-    value = str(value)
+-    while get_cwidth(value) > width:
+-        value = value[:-1]
+-    return value + ' ' * (width-get_cwidth(value))
+-
+-
+-def grid_fragments(draft, width, focused=True):
+-    # Keep the selected column visible even on a narrow terminal. Full names and
+-    # times are provided below the grid; no cell is clipped beyond the viewport.
+-    label_width = min(12, max(7, width-6))
+-    cell = max(6, min(14, width-label_width))
+-    visible = max(1, min(len(draft.ids), (width-label_width)//cell))
+-    first = min(max(0,draft.col-visible+1),len(draft.ids)-visible)
+-    cols = range(first,first+visible)
+-    fragments = [('class:muted', fit('Hari',label_width))]
+-    for c in cols:
+-        fragments.append(('class:muted',fit(draft.masters[c]['name'],cell)))
+-    fragments.append(('', '\n'))
+-    for r,name in enumerate((*DAYS,'Pilihan')):
+-        if r == 7:
+-            fragments.append(('class:rule','─'*(label_width+cell*visible)+'\n'))
+-        fragments.append(('class:muted',fit(name,label_width)))
+-        selected = draft.batch if r==7 else draft.selection[r+1]
+-        for c in cols:
+-            active = focused and r==draft.row and c==draft.col
+-            checked = draft.ids[c] in selected
+-            if active: fragments.append(('[SetCursorPosition]',''))
+-            fragments.append(('class:selected' if active else 'class:success' if checked else '',
+-                              fit(('❯ ' if active else '  ')+('[x]' if checked else '[ ]'),cell)))
++    value = plain(value)
++    if get_cwidth(value) > width:
++        while value and get_cwidth(value)+1 > width:
++            value = value[:-1]
++        value = value + '…' if width else ''
++    return value + ' ' * max(0, width-get_cwidth(value))
++
++
++def hours(master):
++    return (f"{master['start_time']:%H:%M}–{master['end_time']:%H:%M}"
++            + (' (+1)' if master['end_time'] < master['start_time'] else ''))
++
++
++def viewport(draft, width, max_rows):
++    # Seven weekday columns on normal terminals. Extremely narrow terminals
++    # can page days, following the selected cell without losing selections.
++    count = max(1, min(7, (width-5)//4))
++    label = width-count*4
++    day_start = min(max(0, draft.col-count+1), 7-count)
++    size = max(1, min(len(draft.ids), max_rows))
++    row_start = min((draft.row//size)*size, len(draft.ids)-size)
++    return label, range(day_start, day_start+count), range(row_start,row_start+size)
++
++
++def grid_fragments(draft, width, focused=True, max_rows=8):
++    label, days, rows = viewport(draft, width, max_rows)
++    fragments = [('class:muted',fit('Shift / Jam' if label>=23 else 'Shift',label))]
++    for c in days:
++        fragments.append(('class:muted',fit(DAYS[c][:3],4)))
++    for r in rows:
++        master = draft.masters[r]
+         fragments.append(('', '\n'))
++        tone = 'class:number' if r == draft.row else ''
++        time_label = hours(master)
++        if label >= 23:
++            text = fit(master['name'], label-get_cwidth(time_label)-1)+time_label+' '
++        else:
++            text = fit(master['name'], label)
++        fragments.append((tone, text))
++        for c in days:
++            active = focused and r == draft.row and c == draft.col
++            checked = draft.ids[r] in draft.selection[c+1]
++            if active:
++                fragments.append(('[SetCursorPosition]', ''))
++            fragments.append(('class:selected' if active else 'class:success' if checked else '',
++                              ('❯' if active else ' ')+('[x]' if checked else '[ ]')))
+     return fragments
+ 
+ 
+ async def weekly_grid(view, *, masters, selection, batch, effective, earliest,
+                       breadcrumb, notice='', submit_label='Gunakan pengaturan mingguan'):
+     from .admin_workspace import Page
+-    if not masters:
+-        raise ValueError('Belum ada pilihan jam shift aktif.')
+     draft = WeeklyDraft(tuple(masters), selection, batch, str(effective))
+     view.page = Page('ATUR JAM PELAYANAN MINGGUAN', breadcrumb=breadcrumb)
+     view.live = False
+@@ -99,13 +131,19 @@
+     view.motion.announce('')
+     error = [notice]
+     kb = KeyBindings()
++
+     def width():
+-        return max(16, min(CONTENT_WIDTH, 12+14*len(draft.ids)+6, view.app.output.get_size().columns-4))
++        return max(12, min(CONTENT_WIDTH, 76, view.app.output.get_size().columns-4))
++
++    def max_rows():
++        return max(1, min(8, view.app.output.get_size().rows-19))
++
+     def line(text, style='muted'):
+         return Window(FormattedTextControl(lambda:[('class:'+style, text() if callable(text) else text)]),
+                       wrap_lines=True, dont_extend_height=True)
+-    control = FormattedTextControl(lambda: grid_fragments(draft,width()-4,view.app.layout.has_focus(control)),
+-                                   focusable=True, show_cursor=False,key_bindings=kb)
++
++    control = FormattedTextControl(lambda: grid_fragments(draft, width()-2,
++        view.app.layout.has_focus(control), max_rows()), focusable=True, show_cursor=False, key_bindings=kb)
+     @kb.add('up')
+     def up(event): draft.move(dr=-1)
+     @kb.add('down')
+@@ -114,13 +152,19 @@
+     def left(event): draft.move(dc=-1)
+     @kb.add('right')
+     def right(event): draft.move(dc=1)
++    @kb.add('pageup')
++    def pageup(event): draft.move(dr=-max_rows())
++    @kb.add('pagedown')
++    def pagedown(event): draft.move(dr=max_rows())
+     @kb.add('enter')
+     @kb.add(' ')
+     def toggle(event): draft.toggle()
++
+     field = TextArea(text=draft.effective,multiline=False,height=1,style='class:field',prompt='  > ')
+     def apply(days):
+         draft.apply(days)
+         view.app.layout.focus(control)
++
+     def submit():
+         try:
+             result=draft.validate(field.text,earliest)
+@@ -129,12 +173,25 @@
+             view.app.invalidate()
+         else:
+             view.finish(result)
+-    items = [line('Panah: pilih sel · Enter/Spasi: centang'),
+-             Window(control,height=10,wrap_lines=False,always_hide_cursor=True),
+-             line(lambda: ' · '.join(f"{r['name']} {r['start_time']:%H:%M}–{r['end_time']:%H:%M}" for r in draft.masters)),
+-             line('Pilihan: terapkan shift ke beberapa hari sekaligus.'),
+-             Button('Senin–Jumat',handler=lambda:apply(range(1,6)),width=22),
+-             Button('Semua hari',handler=lambda:apply(range(1,8)),width=22),
++
++    def active_info():
++        _, days, rows = viewport(draft,width()-2,max_rows())
++        scope = f' · baris {rows.start+1}–{rows.stop}/{len(draft.ids)}' if len(rows)<len(draft.ids) else ''
++        if len(days)<7:
++            scope += f' · {DAYS[days.start]}–{DAYS[days.stop-1]}'
++        return f"{plain(draft.active['name'])} · {hours(draft.active)} · {DAYS[draft.col]}{scope}"
++
++    bulk = [Button('Senin–Jumat',handler=lambda:apply(range(1,6)),width=17),
++            Button('Semua hari',handler=lambda:apply(range(1,8)),width=16),
++            Button('Kosongkan',handler=lambda:apply(()),width=15)]
++    wide_bulk = VSplit(bulk,padding=1,align=HorizontalAlign.CENTER)
++    narrow_bulk = HSplit(bulk)
++    bulk_actions=DynamicContainer(lambda:wide_bulk if width()>=54 else narrow_bulk)
++    items = [line('Panah: pilih sel · Enter/Spasi: centang · PgUp/PgDn: gulir'),
++             Window(control,height=lambda:Dimension.exact(1+min(max_rows(),len(draft.ids))),
++                    wrap_lines=False,always_hide_cursor=True),
++             line(active_info,'number'),
++             line('Terapkan shift yang disorot:'),bulk_actions,
+              line(f'Mulai berlaku (YYYY-MM-DD, paling awal {earliest})'),field,
+              line('Tidak mengubah jadwal yang sudah tersimpan.'),
+              line(lambda: f'{sum(bool(s) for s in draft.selection.values())} hari · {sum(map(len,draft.selection.values()))} shift per minggu'),
+--- a/tests/test_weekly_grid_002b.py
++++ b/tests/test_weekly_grid_002b.py
+@@ -13,10 +13,12 @@
+ def test_draft_cells_and_bulk():
+     original={1:{1}}
+     draft=WeeklyDraft(MASTERS,original,{4},str(START))
+-    draft.move(dc=2);draft.toggle();draft.apply(range(2,6))
++    assert draft.active['id']==4
++    draft.toggle();draft.apply(range(1,6))
+     assert draft.selection[1]=={1,4} and draft.selection[2]=={4}
+     assert draft.selection[6]==set() and original=={1:{1}}
+-    draft.move(dr=7);draft.toggle();assert not draft.batch
++    draft.apply(())
++    assert draft.selection[1]=={1} and not draft.selection[2]
+ 
+ def test_conflict_and_date():
+     draft=WeeklyDraft(MASTERS,{1:{1,2}},set(),str(START))
+@@ -25,10 +27,10 @@
+     with pytest.raises(ValueError,match='YYYY-MM-DD'):draft.validate('abc',START)
+ 
+ def test_render_full_and_narrow():
+-    draft=WeeklyDraft(MASTERS,{1:{4}},{4},str(START));draft.move(dc=2)
++    draft=WeeklyDraft(MASTERS,{1:{4}},{4},str(START));
+     for width in (40,90):
+         text=''.join(t for _,t in grid_fragments(draft,width))
+-        assert 'Senin' in text and 'Minggu' in text and 'Sore' in text and '❯ [x]' in text
++        assert 'Sen' in text and 'Min' in text and 'Sore' in text and '❯[x]' in text
+         assert max(map(len,text.splitlines()))<=width
+ 
+ def test_previous_policy_loaded(ui004,db,monkeypatch):
+@@ -78,14 +80,14 @@
+                 if mode=='cancel':pipe.send_text('\x1b');return
+                 if mode=='bulk':
+                     # Tab to weekdays, apply Sore, focus returns to grid.
+-                    pipe.send_text('\t\r\t\t\t\t\r')
++                    pipe.send_text('\t\r\t\t\t\t\t\r')
+                 else:
+-                    # Mark Monday Pagi; Tab x4 to submit.
+-                    pipe.send_text('\r\t\t\t\t\r')
++                    # Mark Monday Sore; Tab x5 to submit.
++                    pipe.send_text('\r\t\t\t\t\t\r')
+             def start():view.app.create_background_task(flow());view.app.create_background_task(keys())
+             await asyncio.wait_for(view.app.run_async(pre_run=start),3)
+             return result[0]
+     result=asyncio.run(run())
+     if mode=='cancel':assert result is None
+     elif mode=='bulk':assert result[0]==START and result[1]=={i:({4} if i<6 else set()) for i in range(1,8)}
+-    else:assert result[0]==START and result[1][1]=={1}
++    else:assert result[0]==START and result[1][1]=={4}
+--- a/tests/test_schedule_visual_001.py
++++ b/tests/test_schedule_visual_001.py
+@@ -84,13 +84,13 @@
+                 assert screen is not None
+                 lines=[''.join(screen.data_buffer[y][x].char for x in range(columns)).rstrip() for y in range(rows)]
+                 screens.extend(lines)
+-                pipe.send_text('\r\t\t\t\t\r')
++                pipe.send_text('\r\t\t\t\t\t\r')
+             def start():view.app.create_background_task(flow());view.app.create_background_task(keys())
+             await asyncio.wait_for(view.app.run_async(pre_run=start),4)
+             return result[0],screens
+     result,screen=asyncio.run(run())
+-    assert result[1][1]=={1}
+-    assert any('Senin' in line for line in screen)
++    assert result[1][1]=={4}
++    assert any('Sen' in line and 'Min' in line for line in screen)
+     if rows>=40:
+         border=[i for i,line in enumerate(screen) if '└' in line and '┘' in line]
+         assert border and border[-1]<rows-4, screen
