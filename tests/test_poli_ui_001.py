@@ -28,10 +28,11 @@ def test_preview_real_priority_and_fifo():
     assert snapshot['patients']==rows and snapshot['recent_categories']==('PRIORITAS','PRIORITAS')
 
 
-def test_recall_preview_boundary():
+def test_suspended_preview_requires_reactivation():
     p=patient(status='DITANGGUHKAN',call_cycles=2,called_at=NOW)
     assert ui.upcoming(data([p],now=NOW+timedelta(seconds=299)))==[]
-    assert ui.upcoming(data([p],now=NOW+timedelta(minutes=5)))==[p]
+    assert ui.upcoming(data([p],now=NOW+timedelta(minutes=5)))==[]
+    assert ui.upcoming(data([dict(p,status="MENUNGGU")]))==[dict(p,status="MENUNGGU")]
     assert ui.upcoming(data([dict(p,call_cycles=3)],now=NOW+timedelta(minutes=5)))==[]
 
 
@@ -67,7 +68,7 @@ def test_voice_style_and_manual_option(monkeypatch):
     monkeypatch.setattr(ui,'call_label',lambda v:('warning','Menunggu giliran suara'))
     page=ui.detail_page(data([row]),11)
     assert ('voice:warning','Menunggu giliran suara') in page.lines
-    assert 'manual_absent' in choices(page)
+    assert 'manual_miss' in choices(ui.absence_page(row))
 
 
 def test_multiple_active_shared_pool():
@@ -77,9 +78,10 @@ def test_multiple_active_shared_pool():
     assert '2 panggilan aktif di Poli ini' in labels(page)
 
 
-def test_receipts_and_recall_time():
+def test_receipts_without_time_based_recall():
     row=called()
-    assert '09:05:00 WIB' in labels(ui.receipt(row,absent='Ditangguhkan',motion='absent'))
+    assert 'Ditangguhkan' in labels(ui.receipt(row,absent='Ditangguhkan',motion='absent'))
+    assert 'Recall paling awal' not in labels(ui.receipt(row,absent='Ditangguhkan'))
     assert 'Recall paling awal' not in labels(ui.receipt(dict(row,call_cycles=3),absent='Tidak hadir final'))
     assert 'next' in choices(ui.receipt(row,data=data([patient()])))
     assert 'next' not in choices(ui.receipt(row,data=data([patient()],[])))
@@ -139,7 +141,7 @@ def test_direct_call_arrive_verify_once(monkeypatch):
 
 def test_absent_once_and_no_new_call(monkeypatch):
     row=called();snapshot=data([row]);actions=[]
-    v=FakeView(['absent','yes','back']);c=ui.PoliController(POLI,v);c.data=lambda ident:snapshot
+    v=FakeView(['absent','miss','yes','back']);c=ui.PoliController(POLI,v);c.data=lambda ident:snapshot
     async def action(fn,*a,**kw):actions.append((fn,a,kw));return True,'Ditangguhkan'
     c.action=action
     asyncio.run(c.detail(7,11))

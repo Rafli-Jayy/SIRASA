@@ -1,5 +1,4 @@
 """UI Poli berbasis Workspace Loket. Service tetap otoritas transaksi."""
-from datetime import timedelta
 from .loket_workspace import Choice, Page, card_lines, metric_lines
 from .menu_clinical import (Controller, BACK, LOGOUT, can_work, summary, line,
                             clock, doctor_label, s, call_label, WIB)
@@ -36,7 +35,7 @@ def reason(data):
         return 'Penugasan belum aktif untuk pelayanan.', 'warning', None
     if not upcoming(data,1):
         if any(r['status']=='DITANGGUHKAN' and r['call_cycles']<3 for r in data['patients']):
-            return 'Menunggu waktu recall.', 'muted', 'recall'
+            return 'Ada pasien ditangguhkan; aktifkan kembali jika hadir.', 'muted', 'recall'
         if 'recent_categories' not in data:
             return 'Urutan belum dapat dipastikan.', 'warning', None
         return 'Tidak ada pasien siap dipanggil.', 'muted', 'empty'
@@ -77,7 +76,7 @@ def active_card(data, row=None, *, detail=False):
                                   marker(kind,label) if kind else line(label,style)])
     status = 'DIPANGGIL' if row['status']=='DIPANGGIL' else ('SEDANG DIPERIKSA' if row['examination_id'] else 'DISERAHKAN KE DOKTER')
     lines = [line(f"{row['daily_number']:03d}",'number'),line(f"{row['category']} · {status}",'title'),
-             line(row['room_name'] or data['duty']['clinic_name']),line(f"Panggilan {row['call_cycles']}/3 · {stamp(row['called_at'])}",'muted')]
+             line(row['room_name'] or data['duty']['clinic_name']),line(f"Siklus {row['call_cycles']}/3 · Panggilan {row.get('attempt_number') or 0}/3 · {stamp(row['called_at'])}",'muted')]
     if row['status']=='DIPANGGIL':
         lines.append(marker('waiting','Menunggu kehadiran'))
         if row.get('voice') is not None:
@@ -89,7 +88,7 @@ def active_card(data, row=None, *, detail=False):
 
 def preview_card(data):
     rows = upcoming(data)
-    lines = [line(f"{i}.  {r['daily_number']:03d}  ·  {r['category']}"+(' · Recall' if r['status']=='DITANGGUHKAN' else ''),
+    lines = [line(f"{i}.  {r['daily_number']:03d}  ·  {r['category']}",
                   'warning' if r['category']=='PRIORITAS' else 'number') for i,r in enumerate(rows,1)]
     if not lines:
         lines = [line('Belum ada pasien siap dipanggil' if 'recent_categories' in data else 'Urutan belum dapat dipastikan','muted')]
@@ -128,6 +127,8 @@ def patient_page(data, notice=''):
     for r in data['patients']:
         if r['status'] in ('DIPANGGIL','DILAYANI'):
             choices.append(Choice(f"{r['daily_number']:03d} · {r['room_name'] or '—'} · {r['status']}",('patient',r['queue_id'])))
+    if can_work(data) and any(r['status']=='DITANGGUHKAN' and 1<=r['call_cycles']<3 for r in data['patients']):
+        choices.append(Choice('Antrean ditangguhkan · aktifkan kembali','suspended'))
     lines=status_lines(data)+metrics(data)+active_card(data)+[line('Panggil  ›  Hadir  ›  Verifikasi  ›  Serahkan','number')]
     if any(r['status']=='DIPANGGIL' for r in data['patients']):
         lines.append(line('Pilih nomor aktif untuk melanjutkan konfirmasi.','muted'))
@@ -141,11 +142,35 @@ def detail_page(data, qid, notice='', motion=''):
     choices=[]
     if can_work(data) and row['status']=='DIPANGGIL':
         choices=[Choice('Pasien Hadir','arrive'),Choice('Pasien Belum Hadir','absent')]
-        if row.get('voice') and row['voice'].get('state')!='DIPUTAR':
-            choices.append(Choice('Belum hadir setelah panggilan manual','manual_absent'))
     lines=status_lines(data)+active_card(data,row,detail=True)+[line('✓ Panggil  › Hadir  · Verifikasi  · Serahkan','number')]
     if not choices:lines.append(line('Tindakan tidak tersedia; periksa status penugasan/pasien.','muted'))
     return Page('Konfirmasi Kehadiran Pasien',lines,choices+[BACK],(qid,row['call_cycles'],row['status'],row['call_id']),row,notice,motion=motion,speaker=data.get('speaker'))
+
+
+def absence_page(row):
+    attempt=row.get('attempt_number')
+    actions=[]
+    voice=row.get('voice') or {}
+    if attempt in (1,2,3) and row.get('call_id') is not None:
+        label='Panggil ulang nomor ini' if attempt<3 else 'Tandai terlewat'
+        action='recall' if attempt<3 else 'miss'
+        actions.append(Choice(label,action))
+        if voice.get('state')!='DIPUTAR':
+            actions.append(Choice(label+' setelah konfirmasi suara manual','manual_'+action))
+    lines=card_lines(ACTIVE,[line(f"{row['daily_number']:03d}",'number'),
+                line(f"Siklus {row['call_cycles']}/3 · Panggilan {attempt or '—'}/3"),
+                line('Panggilan ulang menggunakan nomor dan ruang yang sama.','muted')])
+    return Page('Pasien Belum Hadir',lines,actions+[BACK])
+
+
+def suspended_page(data,index=0):
+    rows=[r for r in data['patients'] if r['status']=='DITANGGUHKAN' and 1<=r['call_cycles']<3]
+    last=max(0,(len(rows)-1)//5);index=max(0,min(index,last)); visible=rows[index*5:index*5+5]
+    lines=[line(f"{r['daily_number']:03d} · {r['category']} · Siklus {r['call_cycles']}/3",'number') for r in visible]
+    choices=[Choice(f"Aktifkan {r['daily_number']:03d}",('activate',r['queue_id'],r['call_cycles'])) for r in visible] if can_work(data) else []
+    if index:choices.append(Choice('Halaman sebelumnya','prev'))
+    if index<last:choices.append(Choice('Halaman berikutnya','next'))
+    return Page('Antrean Ditangguhkan',card_lines('PASIEN DITANGGUHKAN',lines or [line('Tidak ada antrean ditangguhkan.','muted')])+[line(f'Halaman {index+1}/{last+1}','muted')],choices+[BACK],index,index)
 
 
 def verification(row):
@@ -163,8 +188,6 @@ def receipt(row, *, absent=None, motion='', data=None):
     else:
         title='Hasil Konfirmasi Ketidakhadiran';heading=ABSENCE
         lines=[line(f"{row['daily_number']:03d}",'number'),marker('absent',str(absent))]
-        if row['call_cycles']<3 and row['called_at'] is not None:
-            lines.append(line('Recall paling awal: '+stamp(row['called_at']+timedelta(minutes=5)),'warning'))
     choices=[Choice('Panggil pasien berikutnya','next')] if absent is None and data is not None and call_allowed(data) else []
     return Page(title,card_lines(heading,lines),choices+[Choice('Kembali ke halaman pemanggilan','back')],motion=motion)
 
@@ -177,8 +200,8 @@ def queue_page(data,index=0):
         state=r['status'].title()
         if r['status']=='DILAYANI':state='Memeriksa' if r['examination_id'] else 'Diserahkan'
         lines.append(line(f"{r['daily_number']:03d} · {r['category']} · {state}",'number'))
-        if r['status']=='DITANGGUHKAN' and r['called_at'] is not None:
-            lines.append(line('Recall paling awal: '+stamp(r['called_at']+timedelta(minutes=5)),'muted'))
+        if r['status']=='DITANGGUHKAN':
+            lines.append(line('Aktifkan kembali setelah pasien hadir.','muted'))
     choices=([Choice('Halaman sebelumnya','prev')] if index else [])+([Choice('Halaman berikutnya','next')] if index<last else [])+[BACK_DASH]
     return Page('02 / Monitoring Antrean Poli',metrics(data)+card_lines('DAFTAR PASIEN AKTIF',lines or [line('Tidak ada pasien aktif','muted')])+[line(f'Halaman {index+1}/{last+1}','muted')],choices,index,index)
 
@@ -243,8 +266,20 @@ class PoliController(Controller):
             if action=='next':
                 ok,result=await self.action(s.call_next,ident)
                 if ok:next_requested=(await self.detail(ident,result['queue_id'],called=True))=='next'
+            elif action=='suspended':await self.suspended(ident)
             elif isinstance(action,tuple) and action[0]=='patient':
                 next_requested=(await self.detail(ident,action[1]))=='next'
+
+    async def suspended(self,ident):
+        index=0
+        while True:
+            action,current=await self.live('Antrean Ditangguhkan',lambda:suspended_page(self.data(ident),index))
+            if action in (None,'back'):return
+            if action in ('next','prev'):
+                index=max(0,current+(1 if action=='next' else -1));continue
+            if isinstance(action,tuple) and action[0]=='activate':
+                if await self.confirm('Aktifkan kembali pasien yang sudah hadir?',[line('Nomor tetap sama; posisi di akhir antrean sejenis.')]):
+                    await self.action(s.reactivate,ident,action[1],action[2])
 
     async def detail(self,ident,qid,*,called=False):
         first=called
@@ -262,11 +297,16 @@ class PoliController(Controller):
                 if ok:
                     answer,_=await self.live('Serah Terima Berhasil',lambda:receipt(row,motion='success',data=self.data(ident)))
                     return answer
-            elif action in ('absent','manual_absent'):
-                manual=action=='manual_absent'
-                label='Konfirmasi panggilan manual & pasien belum hadir?' if manual else 'Konfirmasi pasien belum hadir?'
-                lines=card_lines(ACTIVE,[line(f"{row['daily_number']:03d}",'number'),line(f'Panggilan {cycle}/3')])
-                if await self.confirm(label,lines):
+            elif action=='absent':
+                decision,_=await self.view.menu(absence_page(row))
+                if decision in (None,'back'):continue
+                manual=decision.startswith('manual_')
+                if manual and not await self.confirm('Konfirmasi panggilan manual?',[line('Pastikan nomor telah dipanggil secara manual.')]):continue
+                if decision in ('recall','manual_recall'):
+                    ok,_=await self.action(s.recall_current,ident,qid,cycle,row['call_id'],manual=manual)
+                    first=ok
+                elif decision in ('miss','manual_miss'):
+                    if not await self.confirm('Konfirmasi pasien terlewat?',[line(f"Siklus {cycle}/3; alokasi Dokter dilepas.")]):continue
                     ok,result=await self.action(s.mark_absent,ident,qid,cycle,row['call_id'],manual=manual)
                     if ok:
                         self.notice=result

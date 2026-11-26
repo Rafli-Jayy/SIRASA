@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -66,6 +67,18 @@ def _location_name(raw: str) -> str:
     return clean
 
 
+def _patient_name(raw: object) -> str:
+    """Only a valid fictional patient name; use number-only on invalid data."""
+    if not isinstance(raw, str) or len(raw) > 120:
+        return ""
+    name = " ".join(unicodedata.normalize("NFC", raw).split())
+    if not name or not any(ch.isalpha() for ch in name):
+        return ""
+    if any(not (unicodedata.category(ch)[0] in ("L", "M") or ch in " .-'’") for ch in name):
+        return ""
+    return name
+
+
 def announcement_for(event: Mapping[str, object]) -> str:
     """Variasi kalimat per percobaan; tidak mengubah antrean/engine TTS.
 
@@ -84,6 +97,9 @@ def announcement_for(event: Mapping[str, object]) -> str:
     else:
         raise VoiceValidationError("Tahap pemanggilan tidak dikenal.")
     number = announce_number(event["daily_number"])
+    name = _patient_name(event.get("full_name")) if stage == "POLI" else ""
+    if name:
+        number = f"{number}, atas nama {name}"
     if attempt == 1:
         return f"Nomor antrean, {number}. Silakan menuju {target}."
     if attempt == 2:

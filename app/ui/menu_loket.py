@@ -307,18 +307,34 @@ class LoketController:
                 return
             try:
                 destinations = await self.read(loket.list_capacity_destinations, duty.assignment_id)
-                available = {r['id']: r for r in destinations if r['free_slots'] > 0}
-                details = [line(f"{r['name']}: {r['free_slots']} slot" + (f" — {r['reason']}" if not r['free_slots'] else ''),
-                                'muted' if not r['free_slots'] else 'success') for r in destinations]
+                available = {r['id']: r for r in destinations
+                             if r['reason'] in ('Tersedia', 'Estimasi penuh; tiket masih dapat diterbitkan')}
+                details = []
+                for r in destinations:
+                    if r['reason'] == 'Tersedia':
+                        details.append(line(f"{r['name']} — TERSEDIA", 'success'))
+                        details.append(line('Menerima pendaftaran', 'muted'))
+                    elif r['reason'] == 'Estimasi penuh; tiket masih dapat diterbitkan':
+                        details.append(line(f"{r['name']} — ANTREAN PADAT", 'warning'))
+                        details.append(line('Perkiraan beban tinggi; tetap menerima pendaftaran', 'muted'))
+                    else:
+                        label = ('PENERBITAN DITUTUP' if r['reason'] == 'Di luar shift atau cutoff H-10 menit'
+                                 else 'TIDAK BEROPERASI' if r['reason'] in ('Petugas Poli belum aktif', 'Dokter belum siap atau belum aktif', 'Hari libur', 'Jadwal atau Poli tidak tersedia')
+                                 else 'PENDAFTARAN TIDAK TERSEDIA')
+                        details.append(line(f"{r['name']} — {label}", 'muted'))
+                        details.append(line(r['reason'] or 'Status pelayanan belum diketahui', 'muted'))
                 if not available:
-                    notice, failed = 'Tidak ada kapasitas tiket baru. ' + ('; '.join(dict.fromkeys(r['reason'] for r in destinations)) or 'Poli belum tersedia.'), True
+                    notice, failed = 'Tidak ada Poli yang dapat menerima tiket. ' + ('; '.join(dict.fromkeys(r['reason'] for r in destinations)) or 'Poli belum tersedia.'), True
                     continue
-                chosen, _ = await self.view.menu(Page('Pilih Poli Tujuan', details + [line('Kapasitas diperiksa ulang saat konfirmasi.', 'muted')],
-                    [Choice(f"{r['name']} · {r['free_slots']} slot", r['id']) for r in available.values()] + [BACK]))
+                chosen, _ = await self.view.menu(Page('Pilih Poli Tujuan', details + [line('Kesiapan pelayanan diperiksa ulang saat konfirmasi.', 'muted')],
+                    [Choice(r['name'], r['id']) for r in available.values()] + [BACK]))
                 if chosen not in available:
                     continue
                 target = available[chosen]
-                if not await self.confirm('Konfirmasi Penerbitan', monitor(info, tickets=True) + [line('Poli tujuan: ' + target['name'])],
+                confirmation = monitor(info, tickets=True) + [line('Poli tujuan: ' + target['name'])]
+                if target['reason'] == 'Estimasi penuh; tiket masih dapat diterbitkan':
+                    confirmation.append(line('PERINGATAN: antrean padat menurut estimasi. Tiket tetap dapat diterbitkan; pasien mungkin menunggu lebih lama.', 'warning'))
+                if not await self.confirm('Konfirmasi Penerbitan', confirmation,
                                           f'Terbitkan satu tiket {action.title()}?'):
                     continue
                 ticket = await self.read(loket.issue_ticket, duty.assignment_id, action, chosen)

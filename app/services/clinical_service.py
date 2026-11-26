@@ -1,5 +1,7 @@
 """Poli and Doctor workflow. Each action owns one transaction, no writes on refresh."""
 from datetime import timedelta
+from decimal import Decimal
+from .queue_order import after_five, QueueOrderError
 from ..config import load_settings
 from ..db import open_connection
 from ..repositories import clinical_repo as repo
@@ -44,13 +46,18 @@ def select_doctor(rows):
 
 
 def select_patient(rows,recent,now):
-    """3 calls total; an absent patient releases the doctor until five minutes elapsed."""
-    candidates=[r for r in rows if r['visit_status']=='MENUNGGU_POLI' and r['call_cycles']<3 and
-       (r['status']=='MENUNGGU' or (r['status']=='DITANGGUHKAN' and r['called_at'] is not None and now>=r['called_at']+timedelta(minutes=5)))]
+    """Select only waiting entries; suspended entries require explicit reactivation."""
+    candidates=[r for r in rows if r['visit_status']=='MENUNGGU_POLI' and r['call_cycles']<3 and r['status']=='MENUNGGU']
     if not candidates:return None
     prefer='REGULER' if tuple(recent[:2])==('PRIORITAS','PRIORITAS') else 'PRIORITAS'
     return min(candidates,key=lambda r:(r['category']!=prefer,r['queue_order'],r['queue_id']))
 
+
+def waiting_orders(rows,row):
+    """Same clinic/date/shift (repository scope), same category, active waiting only."""
+    return sorted(Decimal(str(r['queue_order'])) for r in rows
+                  if r['queue_id']!=row['queue_id'] and r['category']==row['category']
+                  and r['status']=='MENUNGGU' and r['visit_status']=='MENUNGGU_POLI' and r['call_cycles']<3)
 
 def _duty(conn,session,ident,*,locked=False):
     _account(conn,session)
@@ -112,6 +119,9 @@ def overview(session,ident):
         result=dict(duty=d,patients=patients,doctors=doctors,speaker=speaker,state=window_state(d))
         if session.role=='POLI':
             result['recent_categories']=repo.recent_categories(conn,d)
+        else:
+            from ..repositories import exam_record_repo
+            result['doctor_metrics']=exam_record_repo.dashboard_metrics(conn,d,patients)
         return result
 
 
@@ -195,20 +205,68 @@ def confirm_arrival(session,ident,qid,cycle,identity):
         return row['daily_number']
 
 
+def _check_poli_call(conn,session,row,cycle,call_id,manual):
+    if call_id is None or row['call_id']!=call_id or not 1<=cycle<=3:
+        raise ClinicalError('Panggilan tidak valid atau berubah.')
+    attempt=row['attempt_number']
+    if type(attempt) is not int or not 1<=attempt<=3:
+        raise ClinicalError('Percobaan panggilan tidak valid.')
+    try:voice.check_before_absence(conn,row,call_id if manual else None,session.user_id,repo.audit,call_id)
+    except voice.VoiceActionError as exc:raise ClinicalError(str(exc)) from exc
+    return attempt
+
+
+def recall_current(session,ident,qid,cycle,call_id,*,manual=False):
+    _role(session,'POLI')
+    with open_connection(load_settings()) as conn:
+        repo.lock(conn);d=_poli(conn,session,ident)
+        row=_patient(conn,d,qid,cycle,'DIPANGGIL')
+        if row['attempt_number']>=3:raise ClinicalError('Maksimal dua panggilan ulang per siklus.')
+        attempt=_check_poli_call(conn,session,row,cycle,call_id,manual)
+        doc=_doctor_for_room(conn,d,row['room_id'])
+        if not doc['allowed'] or doc['availability']!='SIAP' or not doc['claimed'] or doc['examining']:
+            raise ClinicalError('Dokter tujuan tidak lagi siap. Hubungi Admin.')
+        eid=repo.recall(conn,row,d,attempt+1)
+        repo.audit(conn,session.user_id,'POLI_RECALL','call_events',eid,f'Panggilan ulang ke-{attempt}')
+        return dict(number=row['daily_number'],attempt=attempt+1)
+
+
 def mark_absent(session,ident,qid,cycle,call_id,*,manual=False):
     _role(session,'POLI')
     with open_connection(load_settings()) as conn:
         repo.lock(conn);d=_poli(conn,session,ident)
         row=_patient(conn,d,qid,cycle,'DIPANGGIL')
-        if call_id is None or row['call_id']!=call_id or not 1<=cycle<=3:raise ClinicalError('Panggilan tidak valid atau berubah.')
-        try:voice.check_before_absence(conn,row,call_id if manual else None,session.user_id,repo.audit,call_id)
-        except voice.VoiceActionError as exc:raise ClinicalError(str(exc)) from exc
+        if row['attempt_number']!=3:raise ClinicalError('Lakukan dua panggilan ulang sebelum menandai terlewat.')
+        _check_poli_call(conn,session,row,cycle,call_id,manual)
         doc=_doctor_for_room(conn,d,row['room_id'])
-        repo.miss(conn,row,cycle==3)
+        order=None
+        if cycle==1:
+            try:order=after_five(waiting_orders(repo.patients(conn,d,locked=True),row))
+            except QueueOrderError as exc:raise ClinicalError(str(exc)) from exc
+            status='MENUNGGU';message='Nomor dipindahkan setelah maksimal lima antrean sejenis.'
+        elif cycle==2:
+            status='DITANGGUHKAN';message='Nomor ditangguhkan; dapat diaktifkan kembali.'
+        else:
+            status='TIDAK_HADIR';message='Tidak hadir final; tiket ditutup.'
+        repo.miss(conn,row,status,order)
         if doc['raw']=='SIAP':repo.event(conn,doc['attendance_id'],'AVAILABLE')
-        repo.audit(conn,session.user_id,'POLI_ABSENT','queue_entries',qid,'Tidak hadir final' if cycle==3 else 'Ditangguhkan, recall minimal 5 menit dari panggilan')
-        return 'Tidak hadir final' if cycle==3 else 'Ditangguhkan; dokter dilepas; recall setelah 5 menit dari panggilan.'
+        repo.audit(conn,session.user_id,'POLI_ABSENT','queue_entries',qid,message)
+        return message
 
+
+def reactivate(session,ident,qid,cycle):
+    _role(session,'POLI')
+    with open_connection(load_settings()) as conn:
+        repo.lock(conn);d=_poli(conn,session,ident)
+        row=_patient(conn,d,qid,cycle,'DITANGGUHKAN')
+        # Includes pre-patch suspended cycle 1; do not alter existing rows on installation.
+        if not 1<=cycle<3 or row['visit_status']!='MENUNGGU_POLI' or row['room_id'] is not None:
+            raise ClinicalError('Nomor tidak dapat diaktifkan kembali.')
+        orders=waiting_orders(repo.patients(conn,d,locked=True),row)
+        order=(orders[-1] if orders else Decimal(0))+Decimal(1024)
+        repo.reactivate(conn,qid,order)
+        repo.audit(conn,session.user_id,'POLI_REACTIVATE','queue_entries',qid,'Nomor lama diaktifkan di akhir antrean sejenis')
+        return row['daily_number']
 
 def accept(session,ident,qid,cycle):
     _role(session,'DOKTER')

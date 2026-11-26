@@ -39,6 +39,7 @@ def oldest_pending(connection) -> dict[str, Any] | None:
           SELECT te.id AS tts_event_id, t.daily_number, qe.stage,
                  ce.attempt_number,
                  c.name AS counter_name, r.name AS room_name,
+                 p.full_name AS full_name,
                  (t.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
                   AND qe.status='DIPANGGIL'
                   AND ce.cycle_number=qe.call_cycles
@@ -50,6 +51,8 @@ def oldest_pending(connection) -> dict[str, Any] | None:
           JOIN sirasa.tickets t ON t.id=qe.ticket_id
           LEFT JOIN sirasa.counters c ON c.id=ce.counter_id
           LEFT JOIN sirasa.rooms r ON r.id=ce.room_id
+          LEFT JOIN sirasa.visits v ON qe.stage='POLI' AND v.ticket_id=t.id AND v.ended_at IS NULL
+          LEFT JOIN sirasa.patients p ON p.id=v.patient_id
           WHERE te.state='MENUNGGU'
           ORDER BY te.created_at,te.id LIMIT 1 FOR UPDATE OF te SKIP LOCKED
         """)

@@ -22,7 +22,7 @@ def duty(role='POLI',**kw):
 def doctor(**kw):return dict(dict(allowed=True,availability='SIAP',raw='SIAP',claimed=False,examining=False,ready_since=NOW,attendance_id=9,room_id=5,room_name='Ruang 1',doctor_name='Dokter Demo',checked_out_at=None),**kw)
 
 
-def patient(**kw):return dict(dict(queue_id=11,ticket_id=12,visit_id=13,category='REGULER',daily_number=1,queue_order=1024,status='MENUNGGU',visit_status='MENUNGGU_POLI',call_cycles=0,called_at=None,call_id=None,room_id=5,room_name='Ruang 1',accepted=False,examination_id=None,examiner_id=None,simulated_nik='123456',full_name='Pasien Demo'),**kw)
+def patient(**kw):return dict(dict(queue_id=11,ticket_id=12,visit_id=13,category='REGULER',daily_number=1,queue_order=1024,status='MENUNGGU',visit_status='MENUNGGU_POLI',call_cycles=0,called_at=None,call_id=None,attempt_number=3,room_id=5,room_name='Ruang 1',accepted=False,examination_id=None,examiner_id=None,simulated_nik='123456',full_name='Pasien Demo'),**kw)
 
 
 @pytest.mark.parametrize('offset,expected',[(-16,'EARLY'),(-15,'PREP'),(-1,'PREP'),(0,'OPEN'),(240,'ENDED')])
@@ -48,10 +48,11 @@ def test_priority_2_to_1_fifo():
     assert s.select_patient(rows[1:],['PRIORITAS','PRIORITAS'],NOW)['queue_id']==3
 
 
-def test_exact_recall_and_maximum():
+def test_suspended_requires_manual_reactivation_and_maximum():
     row=patient(status='DITANGGUHKAN',call_cycles=1,called_at=NOW)
     assert s.select_patient([row],[],NOW+timedelta(minutes=5,seconds=-1)) is None
-    assert s.select_patient([row],[],NOW+timedelta(minutes=5))==row
+    assert s.select_patient([row],[],NOW+timedelta(minutes=5)) is None
+    assert s.select_patient([dict(row,status='MENUNGGU')],[],NOW)==dict(row,status='MENUNGGU')
     assert s.select_patient([dict(row,call_cycles=3)],[],NOW+timedelta(minutes=10)) is None
 
 
@@ -80,7 +81,9 @@ def tx(monkeypatch):
     monkeypatch.setattr(s.repo,'audit',lambda c,uid,action,*a:events.append(action))
     monkeypatch.setattr(s.repo,'create_call',lambda c,row,doc,d:events.append(('call',row['queue_id'],doc['room_id'])) or 21)
     monkeypatch.setattr(s.repo,'arrive',lambda *a:events.append('arrive'))
-    monkeypatch.setattr(s.repo,'miss',lambda c,row,final:events.append(('miss',final)))
+    monkeypatch.setattr(s.repo,'miss',lambda c,row,status,order:events.append(('miss',status,order)))
+    monkeypatch.setattr(s.repo,'recall',lambda c,row,d,attempt:events.append(('recall',attempt)) or 23)
+    monkeypatch.setattr(s.repo,'reactivate',lambda c,qid,order:events.append(('reactivate',qid,order)))
     monkeypatch.setattr(s.repo,'start_exam',lambda *a:events.append('start') or 30)
     def finish(*a):events.append('finish');state['rows']=[];return 30
     monkeypatch.setattr(s.repo,'finish_exam',finish)
@@ -130,11 +133,11 @@ def test_identity_before_handover(tx):
     assert events[-3:]==['arrive','POLI_ARRIVED','commit']
 
 
-@pytest.mark.parametrize('cycle,final',[(1,False),(2,False),(3,True)])
-def test_absence_releases_doctor_and_final_only_on_third(tx,cycle,final):
+@pytest.mark.parametrize('cycle,status,order',[(1,'MENUNGGU',1024),(2,'DITANGGUHKAN',None),(3,'TIDAK_HADIR',None)])
+def test_absence_releases_doctor_and_final_only_on_third(tx,cycle,status,order):
     events,state=tx;state['rows']=[patient(status='DIPANGGIL',call_cycles=cycle,call_id=22,visit_status='DIPANGGIL_POLI')];state['doctors']=[doctor(claimed=True)]
     s.mark_absent(POLI,7,11,cycle,22)
-    assert events[-5:]==['voice',('miss',final),('AVAILABLE',9,None),'POLI_ABSENT','commit']
+    assert events[-5:]==['voice',('miss',status,order),('AVAILABLE',9,None),'POLI_ABSENT','commit']
 
 
 def test_stale_cycle_and_voice_guard(tx):

@@ -28,6 +28,7 @@ from .animations import Motion, FRAME_SECONDS, INTRO_SECONDS, LOGO_REVEAL_SECOND
 
 from .ui_theme import STYLE, ActionButton
 from . import poli_motion as pm
+from . import doctor_motion as dm
 
 # Penanda struktur visual; bukan style terminal atau status bisnis.
 CARD, END_CARD, METRICS = 'card:start', 'card:end', 'card:metrics'
@@ -185,7 +186,7 @@ def info_rows(lines, width, *, deltas=None, effect='', effect_slot='', effect_te
                 border = 'class:number'
             if is_next and changed[1] and group and group[0][1].startswith('1.'):
                 group = [('class:number', group[0][1]), *group[1:]]
-            if style == CARD and tall and (is_ticket or is_call or is_done or text == pm.RECEIPT):
+            if style == CARD and tall and (is_ticket or is_call or is_done or text in (pm.RECEIPT, dm.ACTIVE, dm.DONE)):
                 number = next((v for _, v in group if v.isascii() and v.isdigit()), '')
                 art = number_art(number)
                 if art and not is_done and max(map(len, art)) <= card_width-4:
@@ -201,6 +202,10 @@ def info_rows(lines, width, *, deltas=None, effect='', effect_slot='', effect_te
                 group = [*group, ('class:muted', 'Menunggu pasien berikutnya' if idle == 'empty' else 'Pasien menunggu panggilan')]
             if text in (pm.ACTIVE, pm.RECEIPT, pm.ABSENCE):
                 group = [pm.render_marker(s,v,motion) if s.startswith(pm.PREFIX) else (s,v) for s,v in group]
+            if text in (dm.ACTIVE, dm.DONE):
+                group = [dm.render_marker(s,v,motion) if s.startswith(dm.PREFIX) else (s,v) for s,v in group]
+                if text == dm.DONE and effect == 'success':
+                    border = 'class:success'
             has_voice = any(s.startswith('voice:') for s, _ in group)
             if has_voice:
                 def audio_line(s, v):
@@ -728,7 +733,8 @@ class Workspace:
                                else None) if self.motion.enabled else None
                 key = (self.motion.frame_key(self.mode, empty=idle=="empty", ready=idle=="ready"),
                        self.motion.spinner() if self.processing else '', voice_frame,
-                       pm.frame_key(self.state.page.lines,self.motion) if self.state and self.mode == 'menu' else ())
+                       pm.frame_key(self.state.page.lines,self.motion) if self.state and self.mode == 'menu' else (),
+                       dm.frame_key(self.state.page.lines,self.motion) if self.state and self.mode == 'menu' else ())
                 if key != previous:
                     self.app.invalidate()
                     previous = key

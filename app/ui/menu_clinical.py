@@ -202,9 +202,10 @@ def run_clinical_dashboard(session,*,show_opening=True):
         view=DoctorWorkspace(session.full_name,role_label='Dokter')
         view.run(DoctorController(session,view).run,show_opening=show_opening)
         return
-    view=Workspace(session.full_name,role_label='Poli' if session.role=='POLI' else 'Dokter')
-    controller=Controller(session,view)
     if session.role=='POLI':
-        from .poli_workspace import PoliController
-        controller=PoliController(session,view)
-    view.run(controller.run,show_opening=show_opening)
+        from .poli_complete import PoliController,PoliWorkspace
+        view=PoliWorkspace(session.full_name,role_label='Poli')
+        view.run(PoliController(session,view).run,show_opening=show_opening)
+        return
+    view=Workspace(session.full_name,role_label='Dokter')
+    view.run(Controller(session,view).run,show_opening=show_opening)

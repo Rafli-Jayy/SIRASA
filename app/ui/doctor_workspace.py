@@ -5,16 +5,14 @@ import asyncio
 from time import monotonic
 from textwrap import wrap
 from ..services import clinical_service as s, exam_service as exam
-from ..services.exam_fields import STEPS, ALLERGY, OUTCOME, display, validate_step, RecordError
+from ..services.exam_fields import STEPS, display, validate_step, validate_final, RecordError
 from .menu_clinical import Controller, summary, can_work, line, message, BACK, LOGOUT
 from .loket_workspace import Choice, Page, Workspace, card_lines, metric_lines
 
-FRAMES=(('⠁⠂⠄⡀','⠂⠄⡀⠁','⠄⡀⠁⠂','⡀⠁⠂⠄'),('◴','◷','◶','◵'),('· ◌ ·','◌ · ·','· · ◌'),('› · ·','· › ·','· · ›'),('» · ·','· » ·','· · »'))
-
-
-def glyph(step,elapsed,enabled=True):
-    frames=FRAMES[step-1]
-    return frames[int(elapsed/.25)%len(frames)] if enabled else frames[0]
+from .doctor_exam_layout import (
+    ExamForm, actions, duration_text, glyph, reference_panel, required_count,
+    stepper, REVIEW_FRAMES, success_glyph,
+)
 
 
 def patient_card(row, text=''):
@@ -42,18 +40,39 @@ def dashboard(data,notice=''):
     return Page('Dashboard Dokter',lines,choices,ctx,data,notice)
 
 
-def review_page(snapshot,notice=''):
-    p=snapshot['patient'];rec=snapshot['record'];mask=rec['saved_mask'];lines=patient_card(p,'Review hasil pemeriksaan')
-    lines+=metric_lines('PROGRES DRAFT',[line(f'Tahap tersimpan: {mask.bit_count()}','number'),line(f'Tahap belum lengkap: {5-mask.bit_count()}','warning')])
+def review_page(snapshot, notice=''):
+    p=snapshot['patient'];rec=snapshot['record'];mask=rec['saved_mask']
+    lines=card_lines('PASIEN AKTIF · REVIEW',[line(f"{p['daily_number']:03d} · {p['category']}",'number'),
+        line(p['full_name']),line(p['room_name'] or 'Ruang pemeriksaan'),
+        line('◉ ○ ○  Review catatan','number'),line('Durasi saat review: '+duration_text(snapshot,monotonic()),'muted')])
+    lines+=metric_lines('KELENGKAPAN DRAFT',[line(f'Tahap tersimpan: {mask.bit_count()}/5','number'),
+        line(f'Isian wajib utama: {required_count(rec)}/3','number'),
+        line(f'Tahap belum lengkap: {5-mask.bit_count()}','warning' if mask!=31 else 'success')])
     choices=[]
     for i,(name,fields) in enumerate(STEPS,1):
-        done=bool(mask&(1<<(i-1))); choices.append(Choice(f'{i:02d}  Lihat / edit {name}'+(' · ✓' if done else ' · Belum lengkap'),('edit',i)))
+        done=bool(mask&(1<<(i-1)))
+        choices.append(Choice(f'{i:02d}  {name} · {len(fields)} field · '+('✓ Tersimpan' if done else 'Belum lengkap'),('edit',i)))
+    ready=False
     if mask==31:
+        try:validate_final(rec);ready=True
+        except RecordError as exc:lines.append(line(str(exc),'warning'))
+    if ready:
         choices.append(Choice('Finalisasi pemeriksaan','finish'))
         d=snapshot['duty']
         if s.window_state(d)=='OPEN' and not d['rest_used'] and (d['ends_at']-d['now']).total_seconds()-max(0,monotonic()-snapshot.get('clock_anchor',monotonic()))>=900:
             choices.append(Choice('Finalisasi & istirahat 15 menit','finish_rest'))
+    lines.append(line('Pilih tahap untuk membaca detail atau edit. Field opsional boleh kosong.','muted'))
     return Page('06 / Review & Finalisasi',lines,choices+[Choice('Keluar · draft tetap tersimpan','back')],data=snapshot,notice=notice)
+
+
+def success_page(snapshot,number,take_rest=False):
+    rec=snapshot['record'];p=snapshot['patient']
+    lines=card_lines('PEMERIKSAAN SELESAI',[line('·  ✓  ·','success'),line(f'{number:03d}','number'),
+        line(p['full_name']),line('Hasil final tersimpan · pelayanan ditutup','success'),
+        line('Hasil pelayanan: '+display('follow_up_kind',rec.get('follow_up_kind'))),
+        line('Catatan pemeriksaan: Final','muted')])
+    if take_rest:lines.append(line('Finalisasi & istirahat berhasil','success'))
+    return Page('Pemeriksaan Berhasil',lines,[Choice('Kembali ke Dashboard Dokter','back')],motion='success')
 
 
 def section_pages(record,step):
@@ -72,9 +91,9 @@ class DoctorWorkspace(Workspace):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         from prompt_toolkit.filters import Condition
-        self.exam_active=False;self.exam_capture=None
+        self.exam_active=False;self.exam_capture=None;self._exam_cursor=None
         kb=self.app.key_bindings
-        for key,action in [('f2','history'),('f3','identity'),('f5','save')]:
+        for key,action in [('f2','history'),('f3','identity'),('f4','reference'),('f5','save')]:
             keys=key if isinstance(key,tuple) else (key,)
             def handler(event,action=action):self._finish(self.exam_capture(action))
             kb.add(*keys,filter=Condition(lambda:self.exam_active and self.mode=='form'),eager=True)(handler)
@@ -85,54 +104,105 @@ class DoctorWorkspace(Workspace):
             result=self.exam_capture('exit')
         return super()._finish(result)
 
+    def _content_width(self):
+        if getattr(self,'exam_active',False):
+            return max(8,min(self._columns()-2,100))
+        return super()._content_width()
+
+    def _footer(self):
+        if getattr(self,'exam_active',False) and self.mode=='form':
+            width=self._content_width()
+            options=(self.footer,'Tab Fokus | F2 F3 F4 F5 | Esc Keluar','Tab F2 F3 F4 F5 Esc','Tab / Esc')
+            from prompt_toolkit.utils import get_cwidth
+            return [('class:muted',next((t for t in options if get_cwidth(t)<=width),'Esc'))]
+        return super()._footer()
+
+    def _menu_rows(self):
+        rows,cursor=super()._menu_rows()
+        if self.mode!='menu' or self.state is None:return rows,cursor
+        page=self.state.page
+        if page.title=='06 / Review & Finalisasi':
+            frame=REVIEW_FRAMES[int(self.motion.clock()/.25)%len(REVIEW_FRAMES)] if self.motion.enabled else REVIEW_FRAMES[0]
+            old,new='◉ ○ ○',frame
+        elif page.title=='Pemeriksaan Berhasil':
+            old,new='·  ✓  ·',success_glyph(self.motion.clock()-self.motion.effect_at,self.motion.enabled)
+            rows=[[(style,(text.replace(old,new) if style=='class:success' else text)) for style,text in row] for row in rows]
+            return rows,cursor
+        else:return rows,cursor
+        return [[(style,text.replace(old,new) if style=='class:number' else text) for style,text in row] for row in rows],cursor
+
+    async def menu(self,page,load=None):
+        # Review-only redraw; no poll, mutation or event produced by animation.
+        if self.motion.enabled and page.title in ('06 / Review & Finalisasi','Pemeriksaan Berhasil'):
+            async def tick():
+                count=0
+                while page.title=='06 / Review & Finalisasi' or count<5:
+                    await asyncio.sleep(.25)
+                    self.app.invalidate();count+=1
+            task=asyncio.create_task(tick())
+            try:return await super().menu(page,load)
+            finally:
+                task.cancel();await asyncio.gather(task,return_exceptions=True)
+        return await super().menu(page,load)
+
     async def exam_form(self,snapshot,step,values,focus_index=0,notice=''):
-        from prompt_toolkit.layout import HSplit,VSplit,Window,ScrollablePane,Dimension
+        from prompt_toolkit.layout import HSplit,VSplit,Window,ScrollablePane,Dimension,DynamicContainer
+        from prompt_toolkit.layout.containers import WindowAlign
         from prompt_toolkit.layout.controls import FormattedTextControl
-        from prompt_toolkit.widgets import TextArea,RadioList,Frame
         from prompt_toolkit.filters import Condition
-        from .ui_theme import ActionButton
-        from .loket_workspace import info_rows,flatten,_fr_center,_wrap
-        rec=snapshot['record'];p=snapshot['patient'];d=snapshot['duty'];name,fields=STEPS[step-1]
+        from .loket_workspace import _wrap
+        rec=snapshot['record'];p=snapshot['patient'];name,_=STEPS[step-1]
         self.title=f'{step:02d} / 06 · {name}'
-        self.footer='Tab / Shift+Tab | Enter pilih | F2 Riwayat | F3 Identitas | F5 Draft | Esc'
+        self.footer='Tab / Shift+Tab | F2 Riwayat | F3 Identitas | F4 Referensi | F5 Draft | Esc'
         self.mode='form';self.exam_active=True;self.motion.announce('');self.motion.clear_metrics()
         self.future=asyncio.get_running_loop().create_future()
-        started=monotonic();base=max(0,(d['now']-p['started_at']).total_seconds()) if p.get('started_at') else 0
-        anchor=snapshot.get('clock_anchor',started)
-        controls=[];items=[]
-        def top():
-            width=max(12,min(self._content_width()-6,66));elapsed=int(base+monotonic()-anchor)
-            marks='  '.join(('✓' if rec['saved_mask']&(1<<i) else '›' if i==step-1 else '·')+str(i+1) for i in range(6))
-            lines=[line(f"Nomor {p['daily_number']:03d} · {p['category']}",'number'),line(f"{glyph(step,monotonic()-started,self.motion.enabled)}  Pemeriksaan aktif · {elapsed//3600:02d}:{elapsed//60%60:02d}:{elapsed%60:02d}",'number'),line(marks,'muted'),line('Data simulasi · * wajib untuk finalisasi','muted')]
-            if notice:lines.append(line(notice,'warning'))
-            return flatten([_fr_center(row,width) for row in info_rows(lines,width)])
-        items.append(Window(FormattedTextControl(top),dont_extend_height=True,wrap_lines=True))
-        for key,label,kind in fields:
-            items.append(Window(FormattedTextControl([('class:muted',label)]),height=1,wrap_lines=True))
-            val=values.get(key)
-            if kind in ('allergy','outcome'):
-                options=ALLERGY if kind=='allergy' else OUTCOME
-                radio=RadioList([('', 'Belum diisi'),*options.items()],default=str(val or ''),select_on_focus=True,open_character=' ',select_character='❯',close_character=' ',show_scrollbar=False)
-                controls.append((key,radio,True));items.append(radio)
-            else:
-                area=TextArea(text='' if val is None else str(val),multiline=kind=='long',height=3 if kind=='long' else 1,style='class:field',prompt='  > ',read_only=Condition(lambda:self.mode!='form'))
-                controls.append((key,area,False));items.append(area)
+        started=monotonic()
+        # Width callback is shared by both layouts; resize never recreates widgets.
+        width=self._content_width
+        form=ExamForm(step,values,width,Condition(lambda:self.mode!='form'),notice)
+        cursor=self._exam_cursor
+        scope=(rec['examination_id'],step)
+        if cursor and cursor[:2]==scope and cursor[2] in form.widgets:
+            widget=form.widgets[cursor[2]]
+            if hasattr(widget,'buffer') and hash(widget.text)==cursor[3]:
+                widget.buffer.cursor_position=min(cursor[4],len(widget.text))
         def capture(action):
-            values={key:(widget.current_value if radio else widget.text) for key,widget,radio in controls}
-            focused=next((i for i,(_,widget,_) in enumerate(controls) if self.app.layout.has_focus(widget)),0)
-            return action,values,focused
+            focused=form.focused(focus_index);key=form.fields[focused][0];widget=form.widgets[key]
+            if hasattr(widget,'buffer'):
+                self._exam_cursor=(*scope,key,hash(widget.text),widget.buffer.cursor_position)
+            else:self._exam_cursor=None
+            return action,form.values(),focused
         self.exam_capture=capture
-        def button(label,action):return ActionButton(label,handler=lambda:self._finish(capture(action)),width=31)
-        items.extend([Window(height=1),button('Simpan & lanjutkan','next'),button('Simpan draft (F5)','save')])
-        if step>1:items.append(button('Sebelumnya','prev'))
-        items.extend([button('Riwayat (F2)','history'),button('Identitas (F3)','identity'),button('Keluar / lanjut nanti','exit')])
-        def frame_width():return max(16,min(self._content_width(),72))
-        pane=ScrollablePane(VSplit([Window(width=2),HSplit(items),Window(width=2)]),width=lambda:Dimension.exact(frame_width()-2),show_scrollbar=False,display_arrows=False)
-        def form_height():
-            natural=pane.preferred_height(frame_width()-2,pane.max_available_height).preferred+2
-            return Dimension(min=0,preferred=natural,max=natural)
-        self.body=HSplit([VSplit([Window(),Frame(pane,width=lambda:Dimension.exact(frame_width())),Window()],height=form_height),Window(height=Dimension(min=0,preferred=0))])
-        self.app.layout.focus(controls[min(focus_index,len(controls)-1)][1]);self.app.invalidate()
+        def top():
+            w=width();elapsed=duration_text(snapshot,monotonic());mark=glyph(step,monotonic()-started,self.motion.enabled)
+            identity=f"{p['daily_number']:03d} · {p['category']} · {p['full_name']}"
+            lines=[]
+            for part in _wrap(identity,w):lines.extend([('class:number',part),('', '\n')])
+            lines.extend([('class:number',f'{mark}  Pemeriksaan aktif · {elapsed}'),('', '\n')])
+            lines.extend(stepper(rec['saved_mask'],step,w))
+            lines.extend([('', '\n'),('class:muted','Data simulasi · '+('Pengisian opsional' if step in (2,3) else '* wajib untuk finalisasi'))])
+            if notice:
+                style='class:success' if notice.startswith('✓') else 'class:warning'
+                lines.extend([('', '\n'),(style,notice)])
+            return lines
+        header=Window(FormattedTextControl(top),dont_extend_height=True,wrap_lines=True,align=WindowAlign.CENTER)
+        content=form.content
+        if step==4:
+            sidebar=reference_panel(rec)
+            wide=VSplit([sidebar,content],padding=1)
+            narrow=HSplit([Window(FormattedTextControl([('class:number','F4 · Baca catatan sebelumnya')]),height=1,wrap_lines=True),content])
+            content=DynamicContainer(lambda:wide if width()>=84 else narrow)
+        nav=actions(step,capture,self._finish,width)
+        # Keep the header and actions fixed for standard terminals. Very short
+        # terminals use a single scrolling pane, still with the global footer.
+        def pane(body):
+            return ScrollablePane(body,width=lambda:Dimension.exact(max(8,width())),
+                                  show_scrollbar=True,display_arrows=True)
+        normal=HSplit([header,pane(content),nav])
+        compact=pane(HSplit([header,content,nav]))
+        inner=DynamicContainer(lambda:normal if self.app.output.get_size().rows>=22 else compact)
+        self.body=VSplit([Window(),HSplit([inner],width=lambda:Dimension.exact(width())),Window()])
+        self.app.layout.focus(form.focus_widget(focus_index));self.app.invalidate()
         async def tick():
             while not self.future.done():
                 await asyncio.sleep(.25 if self.motion.enabled else 1)
@@ -190,17 +260,30 @@ class DoctorController(Controller):
                     if a in (None,'back'):break
                     await self.section_review(r,a,editable=False)
 
-    async def section_review(self,record,step,*,editable):
+    async def section_review(self,record,step,*,editable,reference=False):
         pages=section_pages(record,step);index=0
         while True:
             choices=[Choice('Edit bagian ini','edit')] if editable else []
             if index:choices.append(Choice('Halaman sebelumnya','prev'))
             if index+1<len(pages):choices.append(Choice('Halaman berikutnya','next'))
-            action,_=await self.view.menu(Page(('Review · ' if editable else 'Riwayat · ')+STEPS[step-1][0],pages[index]+[line(f'Halaman {index+1}/{len(pages)}','muted')],choices+[Choice('Kembali ke review' if editable else 'Kembali ke riwayat','back')]))
+            prefix='Referensi · ' if reference else 'Review · ' if editable else 'Riwayat · '
+            back='Kembali ke referensi' if reference else 'Kembali ke review' if editable else 'Kembali ke riwayat'
+            action,_=await self.view.menu(Page(prefix+STEPS[step-1][0],pages[index]+[line(f'Halaman {index+1}/{len(pages)}','muted')],choices+[Choice(back,'back')]))
             if action in (None,'back'):return False
             if action=='edit' and editable:return True
             if action=='next' and index+1<len(pages):index+=1
             elif action=='prev' and index:index-=1
+
+    async def reference(self,record,step):
+        """Read-only access to saved stages, using the acknowledged draft snapshot."""
+        while True:
+            choices=[Choice(f'{i:02d}  {name}',i) for i,(name,_) in enumerate(STEPS,1)
+                     if i<step and record['saved_mask']&(1<<(i-1))]
+            lines=[line('Catatan tersimpan · hanya baca' if choices else 'Belum ada tahap sebelumnya yang tersimpan.','muted')]
+            action,_=await self.view.menu(Page('Referensi Pemeriksaan',lines,choices+[Choice('Kembali ke pengisian','back')]))
+            if action in (None,'back'):return
+            if any(c.value==action for c in choices):
+                await self.section_review(record,action,editable=False,reference=True)
 
     async def examination(self,ident,row):
         qid=row['queue_id'];cycle=row['call_cycles']
@@ -242,7 +325,7 @@ class DoctorController(Controller):
                     if not await self.confirm(label,[line('Hasil menjadi final dan pelayanan ditutup. Catatan tidak dapat diedit lagi.')]):continue
                     ok,number=await self.action(s.finish_exam,ident,qid,cycle,take_rest=action=='finish_rest',record_version=rec['revision'])
                     if not ok:notice=self.notice;continue
-                    await self.view.menu(Page('Pemeriksaan Berhasil',card_lines('PEMERIKSAAN SELESAI',[line(f'{number:03d}','number'),line('✓ Hasil final tersimpan · pelayanan ditutup','success')]),[Choice('Kembali ke Dashboard Dokter','back')],motion='success'))
+                    await self.view.menu(success_page(snapshot,number,action=='finish_rest'))
                     return
                 continue
             if values is None:values={k:rec.get(k) for k,_,_ in STEPS[step-1][1]}
@@ -254,6 +337,8 @@ class DoctorController(Controller):
                 continue
             if action=='identity':
                 await self.view.menu(Page('Identitas Pasien',patient_card(snapshot['patient'],'Identitas hasil Loket'),[BACK]));continue
+            if action=='reference':
+                await self.reference(rec,step);continue
             if action=='exit':
                 answer,_=await self.view.menu(Page('Tinggalkan pemeriksaan?', [line('Pemeriksaan tetap aktif. Simpan draft sebelum kembali ke dashboard.')],[Choice('Lanjutkan pengisian','continue'),Choice('Simpan draft & keluar','save_exit'),Choice('Keluar tanpa menyimpan perubahan lokal','discard')]))
                 if answer=='discard':

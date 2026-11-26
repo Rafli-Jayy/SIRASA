@@ -116,13 +116,13 @@ def queue_control(conn, clinic):
 
 _PATIENTS='''SELECT q.id AS queue_id,q.ticket_id,q.status,q.call_cycles,q.queue_order,q.claimed_room_id AS room_id,
  t.daily_number,t.category,v.id AS visit_id,v.status AS visit_status,p.full_name,p.simulated_nik,
- r.name AS room_name,ce.called_at,ce.id AS call_id,
+ r.name AS room_name,ce.called_at,ce.id AS call_id,ce.attempt_number,
  EXISTS(SELECT 1 FROM sirasa.staff_readiness_history h WHERE h.event_kind='ACCEPT' AND h.queue_entry_id=q.id AND h.attendance_id=%s) AS accepted,
  e.id AS examination_id,e.doctor_attendance_id AS examiner_id,e.started_at
  FROM sirasa.queue_entries q JOIN sirasa.tickets t ON t.id=q.ticket_id AND t.final_status='AKTIF'
  JOIN sirasa.visits v ON v.ticket_id=t.id AND v.ended_at IS NULL JOIN sirasa.clinic_sessions s ON s.id=v.clinic_session_id
  JOIN sirasa.patients p ON p.id=v.patient_id LEFT JOIN sirasa.rooms r ON r.id=q.claimed_room_id
- LEFT JOIN LATERAL (SELECT id,called_at FROM sirasa.call_events WHERE queue_entry_id=q.id ORDER BY cycle_number DESC,attempt_number DESC LIMIT 1) ce ON true
+ LEFT JOIN LATERAL (SELECT id,called_at,attempt_number FROM sirasa.call_events WHERE queue_entry_id=q.id ORDER BY cycle_number DESC,attempt_number DESC LIMIT 1) ce ON true
  LEFT JOIN sirasa.examinations e ON e.visit_id=v.id AND e.ended_at IS NULL
  WHERE q.stage='POLI' AND s.service_date=%s AND s.shift_id=%s AND s.clinic_id=%s AND q.status IN ('MENUNGGU','DITANGGUHKAN','DIPANGGIL','DILAYANI')'''
 
@@ -143,8 +143,6 @@ def recent_categories(conn,d):
 
 
 def create_call(conn,row,doctor,d):
-    if row['status']=='DITANGGUHKAN':
-        write(conn,"UPDATE sirasa.queue_entries SET status='MENUNGGU' WHERE id=%s AND status='DITANGGUHKAN' RETURNING id",(row['queue_id'],))
     return poli.create_call(conn,row,doctor['room_id'],d['attendance_id'])
 
 
@@ -152,9 +150,16 @@ def arrive(conn,qid):
     poli.mark_arrived(conn,qid)
 
 
-def miss(conn,row,final):
-    poli.update_missed(conn,row,'TIDAK_HADIR' if final else 'DITANGGUHKAN',None)
+def recall(conn,row,d,attempt):
+    return poli.add_recall(conn,row,d['attendance_id'],attempt)
 
+
+def miss(conn,row,status,order=None):
+    poli.update_missed(conn,row,status,order)
+
+
+def reactivate(conn,qid,order):
+    poli.reactivate(conn,qid,order)
 
 def start_exam(conn,d,row):
     ident=write(conn,'''INSERT INTO sirasa.examinations(visit_id,room_id,doctor_attendance_id,started_at)

@@ -89,7 +89,7 @@ def service(monkeypatch, *, start=None, waiting=2):
                      ('begin_registration', begin), ('complete_registration', complete),
                      ('mark_missed', miss), ('issue_ticket', issue),
                      ('registration_destination', lambda *_: (3,'Poli Umum')),
-                     ('list_capacity_destinations', lambda *_: [dict(id=3,name='Poli Umum',free_slots=2,reason='Tersedia')]), ('list_clinics', lambda *_: [(3,'Poli Umum'),(4,'Poli Gigi')])]:
+                     ('list_capacity_destinations', lambda *_: [dict(id=3,name='Poli Umum',loket_free=7,poli_free=5,doctor_free=2,free_slots=2,reason='Tersedia')]), ('list_clinics', lambda *_: [(3,'Poli Umum'),(4,'Poli Gigi')])]:
         monkeypatch.setattr(ui.loket, fn, impl)
     return state
 
