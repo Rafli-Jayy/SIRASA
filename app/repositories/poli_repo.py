@@ -18,6 +18,8 @@ SELECT da.id AS assignment_id,da.clinic_id,c.name AS clinic_name,
         AND statement_timestamp() < sh.ends_at
         AND sh.daily_status IS DISTINCT FROM 'DITUTUP'
        ) AS in_shift,
+       (sh.ends_at <= statement_timestamp()) AS checkout_ended,
+       CASE WHEN a.id IS NOT NULL THEN sirasa.operational_pending_rev006(a.id) END AS checkout_pending,
        a.id AS attendance_id,a.checked_out_at,a.availability,da.work_date
 FROM sirasa.duty_assignments da
 JOIN sirasa.users u ON u.id=da.user_id

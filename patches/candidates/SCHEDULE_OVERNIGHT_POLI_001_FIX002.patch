@@ -1,0 +1,334 @@
+diff --git a/app/repositories/poli_repo.py b/app/repositories/poli_repo.py
+--- a/app/repositories/poli_repo.py
++++ b/app/repositories/poli_repo.py
+@@ -13,11 +13,11 @@
+        sh.id AS shift_id,sh.name AS shift_name,sh.start_time,sh.end_time,
+        u.role AS user_role,u.is_active AS user_active,
+        c.is_active AS clinic_active,sh.is_active AS shift_active,
+-       (da.work_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+-        AND sh.start_time <= (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::time
+-        AND (clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::time < sh.end_time
++       (sh.starts_at <= statement_timestamp()
++        AND statement_timestamp() < sh.ends_at
++        AND sh.daily_status IS DISTINCT FROM 'DITUTUP'
+        ) AS in_shift,
+-       a.id AS attendance_id,a.checked_out_at,a.availability
++       a.id AS attendance_id,a.checked_out_at,a.availability,da.work_date
+ FROM sirasa.duty_assignments da
+ JOIN sirasa.users u ON u.id=da.user_id
+ JOIN sirasa.clinics c ON c.id=da.clinic_id
+@@ -25,7 +25,11 @@
+ LEFT JOIN sirasa.attendances a ON a.assignment_id=da.id
+ WHERE da.user_id=%s AND da.duty_type='POLI'
+   AND da.status='TERJADWAL'
+-  AND da.work_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++  AND (da.work_date=(statement_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++       OR (da.work_date=(statement_timestamp() AT TIME ZONE 'Asia/Jakarta')::date-1
++           AND sh.starts_at <= statement_timestamp()
++           AND statement_timestamp() < sh.ends_at
++           AND sh.daily_status IS DISTINCT FROM 'DITUTUP'))
+ """
+ 
+ 
+@@ -39,7 +43,7 @@
+ JOIN sirasa.clinic_sessions cs ON cs.id=v.clinic_session_id
+ JOIN sirasa.rooms r ON r.id=qe.claimed_room_id
+ WHERE qe.stage='POLI' AND cs.clinic_id=%s AND cs.shift_id=%s
+-  AND cs.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++  AND cs.service_date=%s
+   AND qe.status IN ('DIPANGGIL','DILAYANI')
+ """
+ 
+@@ -66,7 +70,7 @@
+ def list_duties(connection, user_id: int):
+     """Ambil seluruh penugasan Poli aktif untuk hari ini."""
+     with connection.cursor() as cur:
+-        cur.execute(_DUTIES + " ORDER BY sh.start_time,c.name", (user_id,))
++        cur.execute(_DUTIES + " ORDER BY da.work_date,sh.start_time,c.name", (user_id,))
+         return _rows(cur)
+ 
+ 
+@@ -102,7 +106,7 @@
+         return int(row[0]) if row else None
+ 
+ 
+-def queue_summary(connection, clinic_id: int, shift_id: int):
++def queue_summary(connection, clinic_id: int, shift_id: int, service_date):
+     """Hitung antrean Poli berdasarkan tahap dan status."""
+     with connection.cursor() as cur:
+         cur.execute("""
+@@ -111,27 +115,27 @@
+           JOIN sirasa.visits v ON v.ticket_id=qe.ticket_id
+           JOIN sirasa.clinic_sessions cs ON cs.id=v.clinic_session_id
+           WHERE qe.stage='POLI' AND cs.clinic_id=%s AND cs.shift_id=%s
+-            AND cs.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++            AND cs.service_date=%s
+           GROUP BY qe.status
+-        """, (clinic_id,shift_id))
++        """, (clinic_id,shift_id,service_date))
+         return {str(status):int(total) for status,total in cur.fetchall()}
+ 
+ 
+-def called_entries(connection, clinic_id: int, shift_id: int):
++def called_entries(connection, clinic_id: int, shift_id: int, service_date):
+     """Daftar nomor aktif yang sedang dipanggil/menunggu dokter di Poli."""
+     with connection.cursor() as cur:
+-        cur.execute(_CALLED + " ORDER BY qe.id", (clinic_id,shift_id))
++        cur.execute(_CALLED + " ORDER BY qe.id", (clinic_id,shift_id,service_date))
+         return _rows(cur)
+ 
+ 
+-def called_for_update(connection, clinic_id: int, shift_id: int, queue_id: int):
++def called_for_update(connection, clinic_id: int, shift_id: int, queue_id: int, service_date):
+     """Kunci satu panggilan aktif sebelum recall/hadir/terlewat."""
+     with connection.cursor() as cur:
+-        cur.execute(_CALLED + " AND qe.id=%s FOR UPDATE OF qe,v", (clinic_id,shift_id,queue_id))
++        cur.execute(_CALLED + " AND qe.id=%s FOR UPDATE OF qe,v", (clinic_id,shift_id,service_date,queue_id))
+         return _one(cur)
+ 
+ 
+-def available_rooms(connection, clinic_id: int, shift_id: int):
++def available_rooms(connection, clinic_id: int, shift_id: int, service_date):
+     """Dokter hadir dan SIAP; ruang tidak sedang dipanggil/diperiksa."""
+     with connection.cursor() as cur:
+         cur.execute("""
+@@ -140,10 +144,14 @@
+           JOIN sirasa.duty_assignments da ON da.room_id=r.id
+           JOIN sirasa.users u ON u.id=da.user_id
+           JOIN sirasa.attendances a ON a.assignment_id=da.id
++          JOIN LATERAL sirasa.effective_shift_window_004b3(da.work_date, da.shift_id) sh ON TRUE
+           WHERE r.clinic_id=%s AND da.shift_id=%s
+             AND da.duty_type='DOKTER' AND da.status='TERJADWAL'
+-            AND da.work_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
+-            AND u.role='DOKTER' AND u.is_active AND r.is_active
++            AND da.work_date=%s
++            AND u.role='DOKTER' AND u.is_active AND r.is_active AND sh.is_active
++            AND sh.starts_at <= statement_timestamp()
++            AND statement_timestamp() < sh.ends_at
++            AND sh.daily_status IS DISTINCT FROM 'DITUTUP'
+             AND a.checked_out_at IS NULL AND a.availability='SIAP'
+             AND NOT EXISTS (
+               SELECT 1 FROM sirasa.examinations e
+@@ -153,11 +161,11 @@
+               WHERE qe.claimed_room_id=r.id AND qe.stage='POLI'
+                 AND qe.status IN ('DIPANGGIL','DILAYANI'))
+           ORDER BY r.name, r.id FOR UPDATE OF a
+-        """, (clinic_id,shift_id))
++        """, (clinic_id,shift_id,service_date))
+         return _rows(cur)
+ 
+ 
+-def next_waiting(connection, queue_control_id: int, clinic_id: int, shift_id: int):
++def next_waiting(connection, queue_control_id: int, clinic_id: int, shift_id: int, service_date):
+     """FIFO dalam sesi Poli; baris dikunci setelah queue_control terkunci."""
+     with connection.cursor() as cur:
+         cur.execute("""
+@@ -171,9 +179,9 @@
+             AND qe.status='MENUNGGU' AND v.status='MENUNGGU_POLI'
+             AND t.final_status='AKTIF'
+             AND cs.clinic_id=%s AND cs.shift_id=%s AND t.final_status='AKTIF'
+-            AND cs.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++            AND cs.service_date=%s
+           ORDER BY qe.queue_order,qe.id LIMIT 1 FOR UPDATE OF qe,v
+-        """, (queue_control_id,clinic_id,shift_id))
++        """, (queue_control_id,clinic_id,shift_id,service_date))
+         return _one(cur)
+ 
+ 
+@@ -231,7 +239,7 @@
+             raise RuntimeError("Antrean sudah berubah. Segarkan halaman.")
+ 
+ 
+-def waiting_positions(connection, queue_control_id: int, category: str, shift_id: int):
++def waiting_positions(connection, queue_control_id: int, category: str, shift_id: int, service_date):
+     """Ambil posisi nomor menunggu untuk aturan geser lima."""
+     with connection.cursor() as cur:
+         cur.execute("""
+@@ -243,9 +251,9 @@
+           WHERE qe.queue_control_id=%s AND qe.stage='POLI'
+             AND qe.status='MENUNGGU' AND t.category=%s
+             AND cs.shift_id=%s AND t.final_status='AKTIF'
+-            AND cs.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++            AND cs.service_date=%s
+           ORDER BY qe.queue_order,qe.id
+-        """, (queue_control_id,category,shift_id))
++        """, (queue_control_id,category,shift_id,service_date))
+         return [Decimal(str(row[0])) for row in cur.fetchall()]
+ 
+ 
+@@ -276,7 +284,7 @@
+                 raise RuntimeError("Tiket sudah berubah. Segarkan halaman.")
+ 
+ 
+-def suspended_entries(connection, clinic_id: int, shift_id: int):
++def suspended_entries(connection, clinic_id: int, shift_id: int, service_date):
+     """Daftar nomor Poli tertunda yang bisa diaktifkan kembali."""
+     with connection.cursor() as cur:
+         cur.execute("""
+@@ -287,13 +295,13 @@
+           JOIN sirasa.clinic_sessions cs ON cs.id=v.clinic_session_id
+           WHERE qe.stage='POLI' AND qe.status='DITANGGUHKAN'
+             AND cs.clinic_id=%s AND cs.shift_id=%s
+-            AND cs.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++            AND cs.service_date=%s
+           ORDER BY qe.id
+-        """, (clinic_id,shift_id))
++        """, (clinic_id,shift_id,service_date))
+         return _rows(cur)
+ 
+ 
+-def suspended_for_update(connection, clinic_id: int, shift_id: int, queue_id: int):
++def suspended_for_update(connection, clinic_id: int, shift_id: int, queue_id: int, service_date):
+     """Kunci antrean tertunda untuk reaktivasi."""
+     with connection.cursor() as cur:
+         cur.execute("""
+@@ -304,9 +312,9 @@
+           JOIN sirasa.clinic_sessions cs ON cs.id=v.clinic_session_id
+           WHERE qe.stage='POLI' AND qe.status='DITANGGUHKAN'
+             AND cs.clinic_id=%s AND cs.shift_id=%s AND qe.id=%s
+-            AND cs.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++            AND cs.service_date=%s
+           FOR UPDATE OF qe
+-        """, (clinic_id,shift_id,queue_id))
++        """, (clinic_id,shift_id,queue_id,service_date))
+         return _one(cur)
+ 
+ 
+@@ -322,7 +330,7 @@
+             raise RuntimeError("Antrean sudah berubah. Segarkan halaman.")
+ 
+ 
+-def public_calls(connection, clinic_id: int, shift_id: int):
++def public_calls(connection, clinic_id: int, shift_id: int, service_date):
+     """Nomor aktif pada sesi petugas, tidak mengekspos nama pasien."""
+     with connection.cursor() as cur:
+         cur.execute("""
+@@ -333,9 +341,9 @@
+           JOIN sirasa.visits v ON v.ticket_id=t.id
+           JOIN sirasa.clinic_sessions cs ON cs.id=v.clinic_session_id
+           WHERE pc.stage='POLI' AND cs.clinic_id=%s AND cs.shift_id=%s
+-            AND cs.service_date=(clock_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++            AND cs.service_date=%s
+           ORDER BY pc.called_at DESC LIMIT 8
+-        """, (clinic_id,shift_id))
++        """, (clinic_id,shift_id,service_date))
+         return _rows(cur)
+ 
+ 
+diff --git a/app/services/poli_service.py b/app/services/poli_service.py
+--- a/app/services/poli_service.py
++++ b/app/services/poli_service.py
+@@ -7,7 +7,7 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+-from datetime import time
++from datetime import date, time
+ from decimal import Decimal
+ from typing import Any
+ 
+@@ -39,6 +39,7 @@
+     availability: str | None
+     clinic_active: bool
+     shift_active: bool
++    work_date: date
+ 
+     @property
+     def can_check_in(self) -> bool:
+@@ -60,6 +61,9 @@
+ 
+ def _bentuk_penugasan(row: dict[str, Any]) -> PoliDuty:
+     """Ubah satu baris hasil query menjadi objek PoliDuty."""
++    work_date = row.get('work_date')
++    if type(work_date) is not date:
++        raise PoliValidationError('Tanggal penugasan Poli tidak valid.')
+     return PoliDuty(
+         assignment_id=int(row["assignment_id"]),clinic_id=int(row["clinic_id"]),
+         clinic_name=row["clinic_name"],shift_id=int(row["shift_id"]),
+@@ -68,6 +72,7 @@
+         attendance_id=int(row["attendance_id"]) if row["attendance_id"] is not None else None,
+         checked_out=row["checked_out_at"] is not None,availability=row["availability"],
+         clinic_active=bool(row["clinic_active"]),shift_active=bool(row["shift_active"]),
++        work_date=work_date,
+     )
+ 
+ 
+@@ -139,8 +144,8 @@
+     require_role(session,"POLI")
+     with open_connection(load_settings()) as conn:
+         duty = _periksa_penugasan_poli(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
+-        counts = repo.queue_summary(conn,duty.clinic_id,duty.shift_id)
+-        active = repo.called_entries(conn,duty.clinic_id,duty.shift_id)
++        counts = repo.queue_summary(conn,duty.clinic_id,duty.shift_id,duty.work_date)
++        active = repo.called_entries(conn,duty.clinic_id,duty.shift_id,duty.work_date)
+         speaker = voice.speaker_snapshot(conn)
+         for row in active:
+             if row['status'] == 'DIPANGGIL':
+@@ -153,7 +158,7 @@
+     require_role(session,"POLI")
+     with open_connection(load_settings()) as conn:
+         duty = _pastikan_poli_siap(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
+-        return repo.available_rooms(conn,duty.clinic_id,duty.shift_id)
++        return repo.available_rooms(conn,duty.clinic_id,duty.shift_id,duty.work_date)
+ 
+ 
+ def _cari_ruangan_siap(rooms: list[dict], room_id: int) -> dict:
+@@ -177,9 +182,9 @@
+     with open_connection(load_settings()) as conn:
+         duty = _pastikan_poli_siap(conn, session, assignment_id)
+         queue_id = _kunci_antrian_poli(conn, duty)
+-        rooms = repo.available_rooms(conn, duty.clinic_id, duty.shift_id)
++        rooms = repo.available_rooms(conn, duty.clinic_id, duty.shift_id, duty.work_date)
+         room = _cari_ruangan_siap(rooms, room_id)
+-        entry = repo.next_waiting(conn, queue_id, duty.clinic_id, duty.shift_id)
++        entry = repo.next_waiting(conn, queue_id, duty.clinic_id, duty.shift_id, duty.work_date)
+         if entry is None:
+             raise PoliValidationError("Belum ada pasien terdaftar yang menunggu di Poli ini.")
+         if int(entry["call_cycles"]) >= 3:
+@@ -197,7 +202,7 @@
+ 
+ 
+ def _current_for_change(conn, duty: PoliDuty, queue_id: int) -> dict:
+-    record = repo.called_for_update(conn,duty.clinic_id,duty.shift_id,queue_id)
++    record = repo.called_for_update(conn,duty.clinic_id,duty.shift_id,queue_id,duty.work_date)
+     if record is None:
+         raise PoliValidationError("Nomor sudah tidak aktif pada Poli/shift ini.")
+     return record
+@@ -247,7 +252,7 @@
+     cycle = int(row["call_cycles"])
+     if cycle == 1:
+         positions = repo.waiting_positions(
+-            conn, control_id, row["category"], duty.shift_id
++            conn, control_id, row["category"], duty.shift_id, duty.work_date
+         )
+         try:
+             order = after_five(positions)
+@@ -287,7 +292,7 @@
+     require_role(session,"POLI")
+     with open_connection(load_settings()) as conn:
+         duty = _periksa_penugasan_poli(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
+-        return repo.suspended_entries(conn,duty.clinic_id,duty.shift_id)
++        return repo.suspended_entries(conn,duty.clinic_id,duty.shift_id,duty.work_date)
+ 
+ 
+ def reactivate(session: UserSession, assignment_id: int, queue_id: int) -> None:
+@@ -297,11 +302,11 @@
+         duty = _pastikan_poli_siap(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
+         ctl_id = _kunci_antrian_poli(conn,duty)
+         row = repo.suspended_for_update(conn,duty.clinic_id,duty.shift_id,
+-                                        _pastikan_id_positif(queue_id,"Antrean"))
++                                        _pastikan_id_positif(queue_id,"Antrean"), duty.work_date)
+         if row is None:
+             raise PoliValidationError("Nomor tidak ditangguhkan pada Poli ini.")
+-        positions = repo.waiting_positions(conn,ctl_id,row["category"],duty.shift_id)
++        positions = repo.waiting_positions(conn,ctl_id,row["category"],duty.shift_id,duty.work_date)
+         order = (positions[-1] if positions else Decimal(0))+Decimal(1024)
+         repo.reactivate(conn,queue_id,order)
+         repo.log_action(conn,session.user_id,"POLI_REACTIVATE","queue_entries",
+                         queue_id,"Nomor kembali ke akhir antrean dengan nomor yang sama")
+@@ -312,4 +317,4 @@
+     require_role(session,"POLI")
+     with open_connection(load_settings()) as conn:
+         duty = _periksa_penugasan_poli(conn,session,_pastikan_id_positif(assignment_id,"Penugasan"))
+-        return repo.public_calls(conn,duty.clinic_id,duty.shift_id)
++        return repo.public_calls(conn,duty.clinic_id,duty.shift_id,duty.work_date)

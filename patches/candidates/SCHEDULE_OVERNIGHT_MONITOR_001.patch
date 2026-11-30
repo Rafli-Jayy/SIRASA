@@ -1,0 +1,182 @@
+diff --git a/app/repositories/checkout_repo.py b/app/repositories/checkout_repo.py
+--- a/app/repositories/checkout_repo.py
++++ b/app/repositories/checkout_repo.py
+@@ -12,6 +12,9 @@
+             SELECT da.id AS assignment_id, da.work_date, da.shift_id,
+                    sh.name AS shift_name, sh.end_time, da.counter_id, da.clinic_id,
+                    a.id AS attendance_id, a.checked_in_at, a.checked_out_at,
++                   (da.work_date < (statement_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
++                    AND (sh.ends_at <= statement_timestamp()
++                         OR sh.daily_status IS NOT DISTINCT FROM 'DITUTUP')) AS old_pending,
+                    CASE WHEN da.duty_type='LOKET' THEN c.name ELSE cl.name END AS location
+             FROM sirasa.duty_assignments da
+             JOIN sirasa.attendances a ON a.assignment_id=da.id
+diff --git a/app/ui/menu_loket.py b/app/ui/menu_loket.py
+--- a/app/ui/menu_loket.py
++++ b/app/ui/menu_loket.py
+@@ -146,6 +146,8 @@
+         now = d.observed_at.astimezone(WIB)
+         start = datetime.combine(d.work_date, d.start_time, tzinfo=WIB)
+         end = datetime.combine(d.work_date, d.end_time, tzinfo=WIB)
++        if d.end_time < d.start_time:
++            end += timedelta(days=1)
+         span = (end-start).total_seconds()
+         if span > 0:
+             ratio = min(1., max(0., (now-start).total_seconds()/span))
+@@ -497,8 +499,7 @@
+     async def remind_old_open(self):
+         # Satu kali saat login; tidak otomatis melakukan check-out saat refresh.
+         rows = await self.read(checkout.pending)
+-        today = datetime.now(WIB).date()
+-        old = [r for r in rows if r['work_date'] < today]
++        old = [r for r in rows if r['old_pending']]
+         if not old:
+             return
+         choices = [Choice(f"{r['work_date']} · {r['location']} · {r['shift_name']}", r['assignment_id']) for r in old]
+diff --git a/app/ui/menu_poli.py b/app/ui/menu_poli.py
+--- a/app/ui/menu_poli.py
++++ b/app/ui/menu_poli.py
+@@ -426,7 +426,7 @@
+ def run_poli_dashboard(session: UserSession) -> None:
+     """Satu loop kerja, Poli tetap dipilih kecuali petugas meminta pindah."""
+     try:
+-        old = [r for r in checkout.pending(session) if r['work_date'] < datetime.now(timezone(timedelta(hours=7))).date()]
++        old = [r for r in checkout.pending(session) if r['old_pending']]
+         if old:
+             choices = [questionary.Choice(
+                 f"{r['work_date']} · {r['location']} · {r['shift_name']}", value=r['assignment_id'])
+diff --git a/app/repositories/admin_monitor_repo.py b/app/repositories/admin_monitor_repo.py
+--- a/app/repositories/admin_monitor_repo.py
++++ b/app/repositories/admin_monitor_repo.py
+@@ -13,11 +13,30 @@
+     return fetch(connection, "SELECT transaction_timestamp() AT TIME ZONE 'Asia/Jakarta' AS wib")[0]['wib']
+ 
+ 
++def active_service_dates(connection, day):
++    """Read active dates from scheduled assignments and effective snapshots."""
++    rows = fetch(connection, """
++        WITH shift_keys AS (
++            SELECT DISTINCT work_date,shift_id FROM sirasa.duty_assignments
++             WHERE status='TERJADWAL' AND work_date IN (%s::date, %s::date - 1)
++        )
++        SELECT DISTINCT k.work_date
++          FROM shift_keys k
++          JOIN LATERAL sirasa.effective_shift_window_004b3(k.work_date,k.shift_id) w ON TRUE
++         WHERE w.is_active AND w.daily_status IS DISTINCT FROM 'DITUTUP'
++           AND w.starts_at <= transaction_timestamp()
++           AND transaction_timestamp() < w.ends_at
++         ORDER BY k.work_date
++    """, (day,)*2)
++    return tuple(row['work_date'] for row in rows)
++
++
+ def attendance(connection, day):
+     return fetch(connection, """
+-        SELECT da.id, da.duty_type AS role, da.status AS assignment_status,
++        SELECT da.id, da.work_date, da.duty_type AS role, da.status AS assignment_status,
+                u.full_name AS staff, (u.is_active AND u.role=da.duty_type) AS account_active,
+                s.name AS shift, s.start_time, s.end_time, s.is_active AS shift_active,
++               s.daily_status,
+                COALESCE(ct.name, cl.name, r.name) AS location,
+                da.counter_id, COALESCE(da.clinic_id,r.clinic_id) AS clinic_id,
+                da.room_id, da.shift_id,
+@@ -126,12 +145,14 @@
+     """, (day,))
+     sessions = fetch(connection, """
+         SELECT cs.id, cs.clinic_id,s.name AS shift,s.start_time,s.end_time,
+-               CASE WHEN c.is_active AND s.is_active AND %s >= s.start_time AND %s < s.end_time
++               CASE WHEN c.is_active AND s.is_active AND s.daily_status IS DISTINCT FROM 'DITUTUP'
++                         AND s.starts_at <= transaction_timestamp()
++                         AND transaction_timestamp() < s.ends_at
+                     THEN sirasa.available_clinic_slots(cs.id) ELSE NULL END AS slots
+         FROM sirasa.clinic_sessions cs JOIN LATERAL sirasa.effective_shift_window_004b3(cs.service_date, cs.shift_id) s ON TRUE
+         JOIN sirasa.clinics c ON c.id=cs.clinic_id
+         WHERE cs.service_date=%s ORDER BY s.start_time,cs.id
+-    """, (now.time(),now.time(),day))
++    """, (day,))
+     rooms = fetch(connection, """
+         SELECT r.id,r.clinic_id,r.name,r.is_active,q.status,t.daily_number,t.service_date,
+                (e.id IS NOT NULL) AS exam_active, et.daily_number AS exam_number, et.service_date AS exam_date
+diff --git a/app/services/admin_monitor_service.py b/app/services/admin_monitor_service.py
+--- a/app/services/admin_monitor_service.py
++++ b/app/services/admin_monitor_service.py
+@@ -1,4 +1,5 @@
+ """Monitoring Admin read-only. Aturan antrean/capacity tetap milik service/DB asli."""
++from datetime import datetime, timedelta
+ from . import admin_service as admin
+ from .loket_service import project_waiting
+ from .voice_call_service import speaker_snapshot
+@@ -12,12 +13,31 @@
+ KINDS=('dashboard','loket','poli','attendance')
+ 
+ 
++def operational_day(connection, now):
++    """One service date; ambiguous overlapping dates are not merged."""
++    days = repo.active_service_dates(connection, now.date())
++    if len(days) > 1:
++        raise admin.AdminValidationError('Tanggal pelayanan aktif bertumpuk. Periksa jadwal lintas hari.')
++    return days[0] if days else now.date()
++
++
++def shift_bounds(row, now):
++    day = row.get('work_date', now.date())
++    start = datetime.combine(day, row['start_time'], tzinfo=now.tzinfo)
++    end = datetime.combine(day, row['end_time'], tzinfo=now.tzinfo)
++    if row['end_time'] < row['start_time']:
++        end += timedelta(days=1)
++    return start, end
++
++
+ def attendance_state(row, now):
+     if row['assignment_status']!='TERJADWAL': return row['assignment_status']
+     if row['check_out'] is not None: return 'CHECK-OUT'
+     if not row['account_active'] or not row['shift_active'] or not row['location_active']: return 'NONAKTIF'
+-    if now.time()<row['start_time']: return 'BELUM MULAI SHIFT'
+-    if now.time()>=row['end_time']: return 'SHIFT BERAKHIR'
++    if row.get('daily_status')=='DITUTUP': return 'DITUTUP'
++    start,end=shift_bounds(row,now)
++    if now<start: return 'BELUM MULAI SHIFT'
++    if now>=end: return 'SHIFT BERAKHIR'
+     if row['check_in'] is None: return 'BELUM CHECK-IN'
+     return row['availability']
+ 
+@@ -26,7 +46,8 @@
+     result=[]
+     for row in rows:
+         r=dict(row);r['state']=attendance_state(r,now)
+-        r['in_shift']=r['start_time']<=now.time()<r['end_time']
++        start,end=shift_bounds(r,now)
++        r['in_shift']=start<=now<end and r.get('daily_status')!='DITUTUP'
+         r['on_duty']=r['state'] in ('AKTIF','SIAP','BELUM_SIAP','ISTIRAHAT')
+         result.append(r)
+     return result
+@@ -57,7 +78,7 @@
+     with open_connection(load_settings()) as connection:
+         readonly_snapshot(connection)
+         admin._authorize(connection, session)
+-        now=repo.clock(connection);day=now.date()
++        now=repo.clock(connection);day=operational_day(connection,now)
+         rows=summarize_attendance(repo.attendance(connection,day),now)
+         data=dict(now=now,day=day,attendance=rows)
+         if kind=='dashboard': data['totals']=repo.totals(connection,day)
+diff --git a/app/services/admin_dashboard_service.py b/app/services/admin_dashboard_service.py
+--- a/app/services/admin_dashboard_service.py
++++ b/app/services/admin_dashboard_service.py
+@@ -9,7 +9,7 @@
+ from ..repositories import admin_repo, admin_monitor_repo as monitor, admin_dashboard_repo as repo
+ from ..repositories.loket_repo import readonly_snapshot
+ from . import admin_service as admin
+-from .admin_monitor_service import summarize_attendance
++from .admin_monitor_service import summarize_attendance, operational_day
+ 
+ # Setelah penjadwalan dicabut, tidak ada lagi halaman weekly/daily/schedules.
+ MASTER = ('users', 'counters', 'clinics', 'rooms', 'shifts')
+@@ -24,7 +24,7 @@
+         readonly_snapshot(conn)
+         admin._authorize(conn, session)
+         now = monitor.clock(conn)
+-        day = now.date()
++        day = operational_day(conn, now) if kind == 'monitor' else now.date()
+         data = dict(day=day, now=now)
+         if kind in MASTER:
+             data['rows'] = admin_repo.list_records(conn, kind)

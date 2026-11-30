@@ -1,0 +1,86 @@
+diff --git a/app/services/holiday_service.py b/app/services/holiday_service.py
+--- a/app/services/holiday_service.py
++++ b/app/services/holiday_service.py
+@@ -108,9 +108,11 @@
+         fresh=_prepare(conn,session,expected.day,expected.reason)
+         if fresh!=expected:
+             raise single.ClosureError('Dampak hari libur berubah. Periksa ulang.')
++        # SQL records the same opening cutoff before closures. Deferred guard
++        # rejects a partially closed day at transaction completion.
++        hid=repo.insert(conn,fresh.day,fresh.reason,session.user_id)
+         for plan in fresh.closures:
+             single.write_plan(conn,session.user_id,plan)
+-        hid=repo.insert(conn,fresh.day,fresh.reason,session.user_id)
+         single.management.repo.audit(conn,session.user_id,'CREATE','operational_holidays',hid,fresh.reason)
+         if single.gen.database_now(conn).astimezone(WIB)>fresh.deadline:
+             raise single.ClosureError('Batas konfirmasi libur H-1 jam telah lewat.')
+diff --git a/app/services/schema_contract.py b/app/services/schema_contract.py
+--- a/app/services/schema_contract.py
++++ b/app/services/schema_contract.py
+@@ -38,6 +38,7 @@
+     "effective_shift_window_004b3", "schedule_week_gap_rev006",
+     "guard_daily_shift_01g2a", "require_loket_ticket_024h",
+     "guard_holiday_record_rev006", "block_holiday_schedule_rev006",
++    "guard_holiday_completion_rev006",
+     "lock_holiday_day_rev006", "holiday_opening_rev006", "holiday_cancel_clear_rev006",
+ })
+ 
+@@ -55,6 +56,7 @@
+     "no_edit_activity_log",
+     "require_loket_ticket_024h",
+     "check_holiday_record_rev006", "block_holiday_daily_rev006", "block_holiday_duty_rev006",
++    "check_holiday_completion_rev006",
+     "block_holiday_override_rev006", "block_holiday_session_rev006", "block_holiday_ticket_rev006",
+     "block_holiday_attendance_rev006",
+ })
+diff --git a/tests/test_holiday_001.py b/tests/test_holiday_001.py
+--- a/tests/test_holiday_001.py
++++ b/tests/test_holiday_001.py
+@@ -107,14 +107,14 @@
+ 
+ def test_atomic_save(tx):
+     assert h.save(ADMIN,PLAN,confirmed=True)==7
+-    assert tx==['begin','lock',('close',99),('close',100),'holiday','audit','notify','commit']
++    assert tx==['begin','lock','holiday',('close',99),('close',100),'audit','notify','commit']
+ 
+ 
+-def test_insert_failure_rolls_back_closures(tx,monkeypatch):
++def test_insert_failure_prevents_closures(tx,monkeypatch):
+     def fail(*a):raise RuntimeError('insert gagal')
+     monkeypatch.setattr(h.repo,'insert',fail)
+     with pytest.raises(RuntimeError):h.save(ADMIN,PLAN,confirmed=True)
+-    assert tx==['begin','lock',('close',99),('close',100),'rollback']
++    assert tx==['begin','lock','rollback']
+ 
+ 
+ def test_stale_plan(tx,monkeypatch):
+diff --git a/tests/test_holiday_cutoff_rev006_001.py b/tests/test_holiday_cutoff_rev006_001.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_holiday_cutoff_rev006_001.py
+@@ -0,0 +1,25 @@
++from dataclasses import replace
++from datetime import datetime,time,timedelta
++import pytest
++from test_holiday_001 import h,single,DAY,NOW,ADMIN,S1,S2,PLAN,tx
++from app.services.scheduling_rules import WIB
++from app.services import schema_contract as schema
++
++
++def test_preclosed_non_index_one_does_not_advance_cutoff():
++    closed=replace(S2,shift_id=5,daily_id=101,index=3,start=time(5),end=time(6),status='DITUTUP')
++    assert h.deadline(DAY,NOW,(S1,S2,closed))==PLAN.deadline
++
++
++def test_holiday_record_precedes_closure_and_failure_rolls_back(tx,monkeypatch):
++    def close(c,u,p):
++        tx.append(('close',p.shift.daily_id))
++        if p.shift.daily_id==100:raise RuntimeError('second closure failed')
++    monkeypatch.setattr(single,'write_plan',close)
++    with pytest.raises(RuntimeError,match='second closure'):h.save(ADMIN,PLAN,confirmed=True)
++    assert tx==['begin','lock','holiday',('close',99),('close',100),'rollback']
++
++
++def test_holiday_completion_gate_in_schema():
++    assert 'guard_holiday_completion_rev006' in schema.EXPECTED_FUNCTIONS
++    assert 'check_holiday_completion_rev006' in schema.EXPECTED_TRIGGERS

@@ -1,0 +1,209 @@
+diff --git a/app/repositories/scheduling_generator_repo.py b/app/repositories/scheduling_generator_repo.py
+--- a/app/repositories/scheduling_generator_repo.py
++++ b/app/repositories/scheduling_generator_repo.py
+@@ -20,5 +20,13 @@
+         ORDER BY da.work_date, sh.start_time, da.id
+     """, (begin, end))
++
++
++def stored_windows(conn, begin, end):
++    """Include open daily snapshots even when no assignment has been made."""
++    return _rows(conn, """SELECT work_date, shift_id, start_time, end_time
++        FROM sirasa.daily_shifts
++        WHERE status='TERBUKA' AND work_date BETWEEN %s AND %s
++        ORDER BY work_date,start_time,shift_id""", (begin, end))
+ 
+ 
+ def doctor_room_eligibility(conn):
+diff --git a/app/services/scheduling_generator_service.py b/app/services/scheduling_generator_service.py
+--- a/app/services/scheduling_generator_service.py
++++ b/app/services/scheduling_generator_service.py
+@@ -100,7 +100,8 @@
+ def build_schedule_preview(inputs: WeekInputs, *, now: datetime,
+                            existing: Iterable[ExistingDuty] = (),
+                            doctor_room_eligibility: Mapping[int, Iterable[int]] | None = None,
+-                           holidays: Iterable[date] = ()) -> SchedulePreview:
++                           holidays: Iterable[date] = (),
++                           stored_windows: Iterable[tuple[int, ShiftWindow]] = ()) -> SchedulePreview:
+     """Pure preview. Optional verified room→staff mapping comes from the caller.
+ 
+     Holiday dates, if supplied, are external scenario inputs only. All existing
+@@ -116,7 +117,7 @@
+     slots = sorted(inputs.slots, key=_key)
+     if len({_key(s) for s in slots}) != len(slots):
+         raise SchedulingRuleError('Slot preview ganda.')
+-    existing = tuple(e for e in existing if inputs.begin - timedelta(days=1) <= e.window.work_date <= inputs.end + timedelta(days=1))
++    existing = tuple(e for e in existing if inputs.begin - timedelta(days=2) <= e.window.work_date <= inputs.end + timedelta(days=2))
+     if len({e.assignment_id for e in existing}) != len(existing):
+         raise SchedulingRuleError('Penugasan existing ganda.')
+     by_key = defaultdict(list)
+@@ -133,10 +134,14 @@
+     day_windows = defaultdict(dict)
+     bad_days = defaultdict(list)
+     def add_window(day, shift_id, w):
+-        prev = day_windows[day].get(shift_id)
+-        if prev is not None and prev != w:
+-            bad_days[day].append('Master shift tidak konsisten untuk satu ID.')
+-        day_windows[day][shift_id] = w
++        if any(sid == shift_id and prior != w for sid, prior in day_windows[day]):
++            bad_days[day].append('Jam shift tidak konsisten untuk satu ID.')
++        # Do not discard conflicting intervals: either can conflict with another day.
++        day_windows[day][(shift_id, w)] = w
++    for shift_id, window in stored_windows:
++        if inputs.begin - timedelta(days=2) <= window.work_date <= inputs.end + timedelta(days=2):
++            validate_normal_shift(window)
++            add_window(window.work_date, shift_id, window)
+     for s in slots:
+         if s.needed > 0 and s.window is not None:
+             try:
+@@ -249,9 +254,18 @@
++def read_neighbor_context(conn, begin, end):
++    """One transaction supplied by caller; include both boundary dates and snapshots."""
++    first, last = begin - timedelta(days=2), end + timedelta(days=2)
++    duties = tuple(_duty_from_row(row) for row in repo.existing_assignments(conn, first, last))
++    windows = tuple((row['shift_id'], ShiftWindow(row['work_date'], row['start_time'], row['end_time']))
++                    for row in repo.stored_windows(conn, first, last))
++    return duties, windows
++
++
+ def _preview_on_connection(conn, session, week_day):
+     # Reuses 01B authorization and repeatable-read/read-only transaction.
+     inputs = _read_week_on_connection(conn, session, week_day)
+     now = repo.database_now(conn)
+-    duties = tuple(_duty_from_row(row) for row in repo.existing_assignments(conn, inputs.begin, inputs.end))
+-    return build_schedule_preview(inputs, now=now, existing=duties,
++    duties, windows = read_neighbor_context(conn, inputs.begin, inputs.end)
++    return build_schedule_preview(inputs, now=now, existing=duties, stored_windows=windows,
+                                   doctor_room_eligibility=_doctor_mapping(conn, inputs))
+ 
+ 
+diff --git a/app/services/scheduling_inputs_service.py b/app/services/scheduling_inputs_service.py
+--- a/app/services/scheduling_inputs_service.py
++++ b/app/services/scheduling_inputs_service.py
+@@ -75,7 +75,7 @@
+ def _role_available(staff, periods, role, window):
+     # staff_unavailability memakai waktu lokal WIB tanpa tzinfo, bukan UTC.
+-    start = datetime.combine(window.work_date, window.start_time)
+-    end = datetime.combine(window.work_date, window.end_time)
++    start = window.starts_at.replace(tzinfo=None)
++    end = window.ends_at.replace(tzinfo=None)
+     blocked = {p['staff_user_id'] for p in periods
+                if p['starts_at'] < end and p['ends_at'] > start}
+     return tuple(sorted(s['id'] for s in staff if s['role'] == role and s['id'] not in blocked))
+@@ -161,7 +161,7 @@
+         weekly=repo.weekly_demands(conn, begin, end), overrides=repo.day_overrides(conn, begin, end),
+         shifts=repo.shifts(conn), locations=repo.locations(conn), staff=repo.active_staff(conn),
+         periods=repo.unavailability(conn, datetime.combine(begin, time.min),
+-                                    datetime.combine(end + timedelta(days=1), time.min)))
++                                    datetime.combine(end + timedelta(days=2), time.min)))
+ 
+ 
+ def read_week(session, week_day: date) -> WeekInputs:
+diff --git a/app/services/routine_allocation_service.py b/app/services/routine_allocation_service.py
+--- a/app/services/routine_allocation_service.py
++++ b/app/services/routine_allocation_service.py
+@@ -146,5 +146,6 @@
+ def build_preview(days, *, now, versions, masters, locations, room_clinics, staff,
+-                  periods, eligibility, protected, existing, legacy_days=(), special_shift=None):
++                  periods, eligibility, protected, existing, legacy_days=(), special_shift=None,
++                  stored_windows=()):
+     if now.utcoffset() is None: raise AllocationError('Waktu acuan wajib memiliki timezone.')
+     now=now.astimezone(WIB)
+     masters=tuple(masters); locations=tuple(locations); staff=tuple(staff); periods=tuple(periods)
+@@ -153,7 +154,11 @@
+     loads=defaultdict(lambda:defaultdict(int))
+     protected=dict(protected)
+     existing = tuple(existing)
+-    occupied = {(e.window.work_date, e.shift_id): e.window for e in existing}
++    stored_windows = tuple(stored_windows)
++    occupied = {(e.shift_id, e.window) for e in existing}
++    for shift_id, window in stored_windows:
++        occupied.add((shift_id, window))
++        protected.setdefault(window.work_date, ('Shift harian sudah tercatat',))
+     for e in existing:
+         protected.setdefault(e.window.work_date,('Penugasan aktif sudah tersedia',))
+         loads[week_bounds(e.window.work_date)[0]][e.user_id]+=int(e.window.duration.total_seconds())
+@@ -185,7 +190,7 @@
+         windows = [ShiftWindow(day, r.start, r.end) for r in valid]
+         try:
+             for window in windows:
+-                for other in occupied.values():
++                for _, other in sorted(occupied, key=lambda item: (item[1].starts_at, item[1].ends_at, item[0])):
+                     validate_shift_gap(window, other)
+         except ValueError as exc:
+             result.append(DayProposal(day,'PERLU DIPERIKSA',notes=tuple(notes)+(str(exc),)));continue
+@@ -205,6 +210,6 @@
+         for proposal in shifts:
+             if any(f.user_id is not None for f in proposal.facilities):
+                 r = proposal.shift
+-                occupied[(day,r.shift_id)] = ShiftWindow(day,r.start,r.end)
++                occupied.add((r.shift_id, ShiftWindow(day,r.start,r.end)))
+         result.append(DayProposal(day,state,tuple(shifts),tuple(notes)))
+     return tuple(result)
+@@ -225,10 +230,12 @@
+         legacy=inputs.weekly_demands(conn,begin,end)
+         legacy_days={d for d in days if any(r['weekday']==d.isoweekday() and r['valid_from']<=d and (r['valid_until'] is None or d<=r['valid_until']) for r in legacy)}
++        from .scheduling_generator_service import read_neighbor_context
++        existing, windows = read_neighbor_context(conn,begin,end)
+         plans=build_preview(days,now=now,versions=versions,masters=inputs.shifts(conn),locations=inputs.locations(conn),
+             room_clinics={r['id']:r['clinic_id'] for r in repo.rooms(conn)},staff=inputs.active_staff(conn),
+             periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=2),time.min)),
+             eligibility=gen.doctor_room_eligibility(conn),protected=repo.protected_dates(conn,begin,end),
+-            existing=tuple(map(_existing,gen.existing_assignments(conn,begin-timedelta(days=1),end+timedelta(days=1)))),
++            existing=existing,stored_windows=windows,
+             legacy_days=legacy_days,special_shift=shift_id)
+         return plans,repo.staff_names(conn)
+ 
+diff --git a/app/services/routine_publish_service.py b/app/services/routine_publish_service.py
+--- a/app/services/routine_publish_service.py
++++ b/app/services/routine_publish_service.py
+@@ -131,10 +131,12 @@
+         if any(r['week_start']==week_bounds(d)[0] and r['status']!='DRAFT' for r in metadata):
+             protected.setdefault(d,('Periode sudah terbit; gunakan pengelolaan jadwal.',))
++    from .scheduling_generator_service import read_neighbor_context
++    existing, windows = read_neighbor_context(conn,begin,end)
+     plans=auto.build_preview(request.days,now=now,versions=effective,masters=masters,
+         locations=inputs.locations(conn),room_clinics={r['id']:r['clinic_id'] for r in allocation_repo.rooms(conn)},
+-        staff=inputs.active_staff(conn),periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=1),time.min)),
++        staff=inputs.active_staff(conn),periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=2),time.min)),
+         eligibility=gen.doctor_room_eligibility(conn),protected=protected,
+-        existing=tuple(map(auto._existing,gen.existing_assignments(conn,begin,end))))
++        existing=existing,stored_windows=windows)
+     plans=tuple(replace(d,state='BELUM DIATUR') if d.day in missing and d.state=='TIDAK ADA SHIFT RUTIN' else d for d in plans)
+     plans,legacy=reconcile_legacy(plans,weekly)
+     return Plan(request,plans,legacy,tuple((r['week_start'],r['id'],r['status']) for r in metadata),tuple(sorted(allocation_repo.staff_names(conn).items())))
+diff --git a/app/services/scheduling_publication_service.py b/app/services/scheduling_publication_service.py
+--- a/app/services/scheduling_publication_service.py
++++ b/app/services/scheduling_publication_service.py
+@@ -12,6 +12,6 @@
+ from ..repositories import scheduling_generator_repo as generator_repo
+ from ..utils.permissions import require_role
+ from .scheduling_generator_service import (SchedulePreview, build_schedule_preview,
+-                                           _duty_from_row, _doctor_mapping, preview_week)
++                                           read_neighbor_context, _doctor_mapping, preview_week)
+ from .scheduling_inputs_service import _load_week_snapshot
+ from .scheduling_rules import validate_normal_change, week_bounds
+@@ -65,10 +65,10 @@
+     # Must be first DB operation on this new connection.
+     repo.lock_publication(conn)
+     inputs = _load_week_snapshot(conn, session, expected.begin)
+-    existing = tuple(_duty_from_row(r) for r in generator_repo.existing_assignments(conn, inputs.begin, inputs.end))
++    existing, windows = read_neighbor_context(conn, inputs.begin, inputs.end)
+     mapping = _doctor_mapping(conn, inputs)
+     actual = build_schedule_preview(inputs, now=generator_repo.database_now(conn), existing=existing,
+-                                    doctor_room_eligibility=mapping)
++                                    stored_windows=windows, doctor_room_eligibility=mapping)
+     if actual != expected:
+         raise PublicationError('Data/waktu penjadwalan berubah. Buat dan konfirmasi preview baru.')
+     return _write_validated_preview(conn, session, actual, mapping)
+diff --git a/app/repositories/scheduling_publication_repo.py b/app/repositories/scheduling_publication_repo.py
+--- a/app/repositories/scheduling_publication_repo.py
++++ b/app/repositories/scheduling_publication_repo.py
+@@ -16,6 +16,6 @@
+             sirasa.clinics, sirasa.rooms, sirasa.operational_weekly_demands,
+             sirasa.operational_day_overrides, sirasa.staff_unavailability,
+-            sirasa.doctor_clinic_eligibility IN SHARE MODE''')
++            sirasa.doctor_clinic_eligibility, sirasa.daily_shifts IN SHARE MODE''')
+ 
+ 
+ def insert_assignment(conn, *, user_id, day, shift_id, role, location_id, actor_id):

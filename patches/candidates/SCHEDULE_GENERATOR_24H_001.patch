@@ -1,0 +1,229 @@
+diff --git a/app/services/scheduling_rules.py b/app/services/scheduling_rules.py
+--- a/app/services/scheduling_rules.py
++++ b/app/services/scheduling_rules.py
+@@ -10,8 +10,6 @@
+ from typing import Iterable
+ 
+ WIB = timezone(timedelta(hours=7), name="WIB")
+-OPEN_TIME = time(7)
+-CLOSE_TIME = time(21, 30)
+ MIN_GAP = timedelta(minutes=30)
+ EDIT_LEAD = timedelta(hours=3)
+ HOLIDAY_LEAD = timedelta(hours=1)
+@@ -34,7 +32,7 @@
+ 
+ @dataclass(frozen=True)
+ class ShiftWindow:
+-    """Jam shift master pada satu tanggal operasional; bukan ID shift publikasi."""
++    """Interval WIB dengan tanggal awal shift, bukan ID shift publikasi."""
+ 
+     work_date: date
+     start_time: time
+@@ -45,8 +43,10 @@
+         if any(not isinstance(t, time) or t.tzinfo is not None
+                for t in (self.start_time, self.end_time)):
+             raise SchedulingRuleError("Jam shift harus berupa time lokal tanpa timezone.")
+-        if self.start_time >= self.end_time:
+-            raise SchedulingRuleError("Shift harus selesai setelah mulai pada tanggal yang sama.")
++        if self.start_time == self.end_time:
++            raise SchedulingRuleError("Jam mulai dan selesai tidak boleh sama.")
++        if self.end_time < self.start_time and self.work_date == date.max:
++            raise SchedulingRuleError("Tanggal selesai di luar rentang kalender.")
+ 
+     @property
+     def starts_at(self) -> datetime:
+@@ -54,7 +54,8 @@
+ 
+     @property
+     def ends_at(self) -> datetime:
+-        return datetime.combine(self.work_date, self.end_time, WIB)
++        end_day = self.work_date + timedelta(days=int(self.end_time < self.start_time))
++        return datetime.combine(end_day, self.end_time, WIB)
+ 
+     @property
+     def duration(self) -> timedelta:
+@@ -62,18 +63,13 @@
+ 
+ 
+ def validate_normal_shift(shift: ShiftWindow) -> None:
+-    """Batas generator normal; tidak mengubah/menghapus master lama."""
+-    if shift.start_time < OPEN_TIME or shift.end_time > CLOSE_TIME:
+-        raise SchedulingRuleError("Shift normal harus berada pada 07.00–21.30 WIB.")
++    """Validasi interval penuh; 00:00 sampai 23:59, termasuk lintas malam."""
++    if not isinstance(shift, ShiftWindow) or not timedelta(0) < shift.duration < timedelta(days=1):
++        raise SchedulingRuleError("Durasi shift wajib positif dan kurang dari 24 jam.")
+ 
+ 
+ def validate_shift_gap(first: ShiftWindow, second: ShiftWindow) -> None:
+-    """Jeda 30 menit untuk dua shift pada tanggal yang sama.
+-
+-    Istirahat minimum antarhari belum diputuskan; tidak diberlakukan di sini.
+-    """
+-    if first.work_date != second.work_date:
+-        return
++    """Jeda operasional 30 menit, termasuk batas tanggal layanan."""
+     earlier, later = sorted((first, second), key=lambda s: s.starts_at)
+     if later.starts_at < earlier.ends_at:
+         raise SchedulingRuleError("Shift tidak boleh bertumpang tindih.")
+@@ -91,8 +87,9 @@
+     kelak wajib memverifikasi approval. Batas kumulatif belum ditentukan.
+     """
+     validate_normal_shift(candidate)
+-    same_day = [shift for shift in existing if shift.work_date == candidate.work_date]
+-    for shift in same_day:
++    others = tuple(existing)
++    same_day = [shift for shift in others if shift.work_date == candidate.work_date]
++    for shift in others:
+         validate_shift_gap(shift, candidate)
+     if same_day and extra_shift_approved is not True:
+         raise SchedulingRuleError("Shift tambahan memerlukan persetujuan Admin.")
+@@ -138,7 +135,7 @@
+ 
+     Tidak menggeser jam dan tidak membuat jadwal. Validasi kebutuhan, konflik,
+     publikasi lama, serta availability belum menjadi tanggung jawab filter ini.
+-    Shift master di luar rentang ditolak, bukan diubah secara diam-diam.
++    Interval tidak valid ditolak, bukan diubah secara diam-diam.
+     """
+     current = _wib(now)
+     begin, end = week_bounds(week_day)
+diff --git a/app/services/routine_schedule_service.py b/app/services/routine_schedule_service.py
+--- a/app/services/routine_schedule_service.py
++++ b/app/services/routine_schedule_service.py
+@@ -73,6 +73,9 @@
+         rows.extend(RoutineShift(day, r['id'], r['name'], r['start_time'], r['end_time']) for r in selected)
+     if not rows:
+         raise SchedulingRuleError('Pilih minimal satu shift rutin dalam seminggu.')
++    # Validate the repeating weekly boundary, including Sunday -> Monday.
++    from .operational_shift_window import validate_weekly_operational_gaps
++    validate_weekly_operational_gaps((r.weekday, r.start, r.end) for r in rows)
+     return tuple(rows)
+ 
+ 
+diff --git a/app/services/scheduling_generator_service.py b/app/services/scheduling_generator_service.py
+--- a/app/services/scheduling_generator_service.py
++++ b/app/services/scheduling_generator_service.py
+@@ -8,7 +8,7 @@
+ 
+ from collections import defaultdict
+ from dataclasses import dataclass
+-from datetime import date, datetime
++from datetime import date, datetime, timedelta
+ from typing import Mapping, Iterable
+ 
+ from ..repositories import scheduling_generator_repo as repo
+@@ -116,7 +116,7 @@
+     slots = sorted(inputs.slots, key=_key)
+     if len({_key(s) for s in slots}) != len(slots):
+         raise SchedulingRuleError('Slot preview ganda.')
+-    existing = tuple(e for e in existing if inputs.begin <= e.window.work_date <= inputs.end)
++    existing = tuple(e for e in existing if inputs.begin - timedelta(days=1) <= e.window.work_date <= inputs.end + timedelta(days=1))
+     if len({e.assignment_id for e in existing}) != len(existing):
+         raise SchedulingRuleError('Penugasan existing ganda.')
+     by_key = defaultdict(list)
+@@ -127,7 +127,8 @@
+         by_key[e.key].append(e)
+         by_day[e.window.work_date].append(e)
+         staff_day[(e.window.work_date, e.user_id)].append(e)
+-        workload[e.user_id] += _seconds(e.window)
++        if inputs.begin <= e.window.work_date <= inputs.end:
++            workload[e.user_id] += _seconds(e.window)
+     # Gap is interpreted conservatively across distinct operating shift IDs on a day.
+     # Multiple facilities in one shift ID share the same operational window.
+     day_windows = defaultdict(dict)
+@@ -150,13 +151,17 @@
+             validate_normal_shift(e.window)
+         except SchedulingRuleError:
+             bad_days[e.window.work_date].append('Ada penugasan lama di luar rentang normal.')
+-    for day, windows in day_windows.items():
+-        ordered = sorted(windows.values(), key=lambda w: w.starts_at)
+-        for a, b in zip(ordered, ordered[1:]):
++    ordered = sorted((w for windows in day_windows.values() for w in windows.values()), key=lambda w: w.starts_at)
++    # Check all pairs: an enclosing long interval can overlap multiple later shifts.
++    for index, first in enumerate(ordered):
++        for second in ordered[index+1:]:
++            if second.starts_at - first.ends_at >= timedelta(minutes=30):
++                break
+             try:
+-                validate_shift_gap(a, b)
++                validate_shift_gap(first, second)
+             except SchedulingRuleError as exc:
+-                bad_days[day].append(str(exc))
++                for day in {first.work_date, second.work_date}:
++                    bad_days[day].append(str(exc))
+     for (day, uid), duties in staff_day.items():
+         if len(duties) > 1:
+             bad_days[day].append('Ada petugas dengan beberapa penugasan existing; perlu review Admin.')
+@@ -164,7 +169,8 @@
+     pending = defaultdict(list)
+     known_keys = {_key(s) for s in slots}
+     notes = []
+-    if any(e.key not in known_keys for e in existing):
++    if any(e.key not in known_keys for e in existing
++           if inputs.begin <= e.window.work_date <= inputs.end):
+         notes.append('Ada penugasan aktif di luar kebutuhan efektif; dipertahankan dan perlu ditinjau.')
+     for s in slots:
+         k = _key(s)
+diff --git a/app/services/routine_allocation_service.py b/app/services/routine_allocation_service.py
+--- a/app/services/routine_allocation_service.py
++++ b/app/services/routine_allocation_service.py
+@@ -65,8 +65,10 @@
+         self.shift, self.day = shift, day
+         self.room_clinics, self.eligibility = room_clinics, eligibility
+         self.used, self.load = used, load
+-        self.duration = int(ShiftWindow(day, shift.start, shift.end).duration.total_seconds())
+-        start,end = datetime.combine(day,shift.start),datetime.combine(day,shift.end)
++        window = ShiftWindow(day, shift.start, shift.end)
++        self.duration = int(window.duration.total_seconds())
++        # Repository returns local WIB timestamps without timezone.
++        start,end = window.starts_at.replace(tzinfo=None),window.ends_at.replace(tzinfo=None)
+         unavailable = {r['staff_user_id'] for r in periods if r['starts_at'] < end and r['ends_at'] > start}
+         self.pools = {role:{r['id'] for r in staff if r['role']==role} - unavailable
+                       for role in ('LOKET','POLI','DOKTER')}
+@@ -150,6 +152,8 @@
+     if special_shift is not None and len(days)!=1: raise AllocationError('Jadwal khusus hanya satu tanggal.')
+     loads=defaultdict(lambda:defaultdict(int))
+     protected=dict(protected)
++    existing = tuple(existing)
++    occupied = {(e.window.work_date, e.shift_id): e.window for e in existing}
+     for e in existing:
+         protected.setdefault(e.window.work_date,('Penugasan aktif sudah tersedia',))
+         loads[week_bounds(e.window.work_date)[0]][e.user_id]+=int(e.window.duration.total_seconds())
+@@ -177,6 +181,15 @@
+                 raise AllocationError('Master shift berbeda dari snapshot konfigurasi rutin.')
+         except ValueError as exc:
+             result.append(DayProposal(day,'PERLU DIPERIKSA',notes=tuple(notes)+(str(exc),)));continue
++        # All actual windows supplied by the caller (including neighboring dates)
++        # and earlier accepted proposals participate in operational gap checks.
++        windows = [ShiftWindow(day, r.start, r.end) for r in valid]
++        try:
++            for window in windows:
++                for other in occupied.values():
++                    validate_shift_gap(window, other)
++        except ValueError as exc:
++            result.append(DayProposal(day,'PERLU DIPERIKSA',notes=tuple(notes)+(str(exc),)));continue
+         shifts=[]; used=set()
+         for r in valid:
+             try: validate_normal_change(now,new=ShiftWindow(day,r.start,r.end))
+@@ -188,6 +201,10 @@
+             if isinstance(s,_ShiftAllocator): s.expand()
+         shifts=[s.result() if isinstance(s,_ShiftAllocator) else s for s in shifts]
+         state='ADA USULAN' if any(f.user_id is not None for s in shifts for f in s.facilities) else 'BELUM ADA USULAN'
++        for proposal in shifts:
++            if any(f.user_id is not None for f in proposal.facilities):
++                r = proposal.shift
++                occupied[(day,r.shift_id)] = ShiftWindow(day,r.start,r.end)
+         result.append(DayProposal(day,state,tuple(shifts),tuple(notes)))
+     return tuple(result)
+ 
+@@ -207,9 +224,9 @@
+         legacy_days={d for d in days if any(r['weekday']==d.isoweekday() and r['valid_from']<=d and (r['valid_until'] is None or d<=r['valid_until']) for r in legacy)}
+         plans=build_preview(days,now=now,versions=versions,masters=inputs.shifts(conn),locations=inputs.locations(conn),
+             room_clinics={r['id']:r['clinic_id'] for r in repo.rooms(conn)},staff=inputs.active_staff(conn),
+-            periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=1),time.min)),
++            periods=inputs.unavailability(conn,datetime.combine(begin,time.min),datetime.combine(end+timedelta(days=2),time.min)),
+             eligibility=gen.doctor_room_eligibility(conn),protected=repo.protected_dates(conn,begin,end),
+-            existing=tuple(map(_existing,gen.existing_assignments(conn,begin,end))),
++            existing=tuple(map(_existing,gen.existing_assignments(conn,begin-timedelta(days=1),end+timedelta(days=1)))),
+             legacy_days=legacy_days,special_shift=shift_id)
+         return plans,repo.staff_names(conn)
+ 

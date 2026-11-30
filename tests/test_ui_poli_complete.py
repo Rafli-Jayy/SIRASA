@@ -109,7 +109,8 @@ def test_shift_states(state,changes,expected):
     page=ui.shift_page(snap(state=state,duty=duty(**changes),patients=[]))
     assert page.payload['countdown_title']==expected
     assert ('rest' in actions(page))==(state=='OPEN' and not changes)
-    assert 'checkout' in actions(page)
+    assert 'checkout' not in actions(page)
+    assert 'Check-out belum tersedia' in plain(page)
 
 
 def test_rest_denied_with_unanswered_call():

@@ -240,6 +240,7 @@ def render(page,w,height,elapsed,enabled,one_shot='',one_elapsed=0.,focus=None,*
         add('Istirahat 15 menit · '+p['rest'],'muted')
         if p.get('pending') is not None:add(f"Kewajiban shift (snapshot): {p['pending']}",'warning')
         if p.get('rest_block'):add(p['rest_block'],'warning')
+        if p.get('checkout_block'):add(p['checkout_block'],'warning')
         if one_shot in ('checkin','checkout'):add(glyph(one_shot,one_elapsed,enabled)+' '+('Check-in berhasil' if one_shot=='checkin' else 'Check-out berhasil'),'success')
     elif kind=='public':
         calls=p['calls'];split=w>=72;cell=(w-1)//2 if split else w

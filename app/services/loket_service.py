@@ -24,6 +24,7 @@ from .queue_order import QueueOrderError, after_five
 from . import voice_call_service as voice
 from .scheduling_rules import ShiftEnd
 from ..config import load_settings
+from .checkout_rules import checkout_block
 from ..utils.permissions import AccessDenied, require_role
 from ..session import UserSession
 from ..db import open_connection
@@ -65,6 +66,18 @@ class Duty:
     rest_until: datetime | None = None
     checkout_seconds: int | None = None
     raw_availability: str | None = None
+    checkout_ended: bool | None = None
+    checkout_pending: int | None = None
+
+    @property
+    def checkout_reason(self) -> str | None:
+        if self.attendance_id is None or self.checked_out:
+            return 'Kehadiran tidak aktif.'
+        return checkout_block(self.checkout_ended, self.checkout_pending)
+
+    @property
+    def can_checkout(self) -> bool:
+        return self.checkout_reason is None
 
     @property
     def can_issue(self) -> bool:
@@ -125,6 +138,7 @@ def _bentuk_penugasan(row: dict[str, Any]) -> Duty:
         shift_id=row.get("shift_id"), preparation=bool(row.get("preparation")), soft_closing=bool(row.get("soft_closing")),
         issue_window=row.get("issue_window"), rest_window=bool(row.get("rest_window")), rest_used=bool(row.get("rest_used")),
         rest_until=row.get("rest_until"),checkout_seconds=row.get("checkout_seconds"),raw_availability=row.get("raw_availability"),
+        checkout_ended=row.get("checkout_ended"), checkout_pending=row.get("checkout_pending"),
     )
 
 

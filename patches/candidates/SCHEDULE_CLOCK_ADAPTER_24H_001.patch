@@ -1,0 +1,263 @@
+diff --git a/app/repositories/master_shift_repo.py b/app/repositories/master_shift_repo.py
+--- a/app/repositories/master_shift_repo.py
++++ b/app/repositories/master_shift_repo.py
+@@ -1,7 +1,8 @@
+ """Master editing, without modifying any referenced template."""
+-from .scheduling_inputs_repo import _rows
++from .scheduling_inputs_repo import _rows, _shift_rows
++from ..services.scheduling_rules import shift_clock_sql
+ 
+ REFERENCES = (
+     ('weekly_schedules', 'Jadwal mingguan lama'),
+     ('duty_assignments', 'Penugasan petugas'),
+     ('clinic_sessions', 'Sesi Poli'),
+@@ -36,16 +37,16 @@
+             result.append((label, int(cur.fetchone()[0])))
+         return tuple(result)
+ 
+ 
+ def lock_shift(conn, shift_id):
+-    rows = _rows(conn, '''SELECT id,name,start_time,end_time,is_active
++    rows = _shift_rows(conn, '''SELECT id,name,start_time,end_time::text AS end_time,is_active
+         FROM sirasa.shifts WHERE id=%s FOR UPDATE''', (shift_id,))
+     return rows[0] if rows else None
+ 
+ 
+ def update(conn, shift_id, name, start, end, active):
+     with conn.cursor() as cur:
+-        cur.execute('''UPDATE sirasa.shifts SET name=%s,start_time=%s,end_time=%s,is_active=%s
+-            WHERE id=%s RETURNING id''', (name,start,end,active,shift_id))
++        cur.execute('''UPDATE sirasa.shifts SET name=%s,start_time=%s::time,end_time=%s::time,is_active=%s
++            WHERE id=%s RETURNING id''', (name,shift_clock_sql(start),shift_clock_sql(end,end=True),active,shift_id))
+         if cur.fetchone() is None:
+             raise ValueError('Master shift tidak ditemukan.')
+diff --git a/app/repositories/scheduling_inputs_repo.py b/app/repositories/scheduling_inputs_repo.py
+--- a/app/repositories/scheduling_inputs_repo.py
++++ b/app/repositories/scheduling_inputs_repo.py
+@@ -1,14 +1,24 @@
+ """SCHED-INPUTS-01B: baca input jadwal, tanpa mutasi database."""
+ from __future__ import annotations
++
++from ..services.scheduling_rules import parse_shift_clock
+ 
+ 
+ def _rows(conn, sql, params=()):
+     with conn.cursor() as cur:
+         cur.execute(sql, params)
+         names = [col.name for col in cur.description]
+         return [dict(zip(names, row)) for row in cur.fetchall()]
++
++
++def _shift_rows(conn, sql, params=()):
++    """Decode only explicit shift end-time text projections, not all SQL times."""
++    rows = _rows(conn, sql, params)
++    for row in rows:
++        row['end_time'] = parse_shift_clock(row['end_time'], end=True)
++    return rows
+ 
+ 
+ def begin_read_only(conn):
+     """Harus statement pertama pada koneksi baru; satu snapshot konsisten."""
+     with conn.cursor() as cur:
+@@ -41,12 +51,12 @@
+         ORDER BY service_date, id
+     """, (begin, end))
+ 
+ 
+ def shifts(conn):
+-    return _rows(conn, """
+-        SELECT id, name, start_time, end_time, is_active
++    return _shift_rows(conn, """
++        SELECT id, name, start_time, end_time::text AS end_time, is_active
+         FROM sirasa.shifts ORDER BY id
+     """)
+ 
+ 
+ def locations(conn):
+diff --git a/app/repositories/scheduling_management_repo.py b/app/repositories/scheduling_management_repo.py
+--- a/app/repositories/scheduling_management_repo.py
++++ b/app/repositories/scheduling_management_repo.py
+@@ -1,7 +1,8 @@
+ """01D2 — konfigurasi jadwal, SQL berparameter, transaksi milik service."""
+ from .scheduling_inputs_repo import _rows
++from ..services.scheduling_rules import shift_clock_sql
+ 
+ 
+ def lock_configuration(conn):
+     # Same first lock as publication. Short, no human interaction inside transaction.
+     with conn.cursor() as cur:
+@@ -37,11 +38,12 @@
+         return cur.fetchone()[0]
+ 
+ 
+ def insert_shift(conn, name, start, end):
+     with conn.cursor() as cur:
+-        cur.execute('INSERT INTO sirasa.shifts (name,start_time,end_time) VALUES (%s,%s,%s) RETURNING id', (name,start,end))
++        cur.execute('INSERT INTO sirasa.shifts (name,start_time,end_time) VALUES (%s,%s::time,%s::time) RETURNING id',
++                    (name,shift_clock_sql(start),shift_clock_sql(end,end=True)))
+         return int(cur.fetchone()[0])
+ 
+ 
+ def insert_pattern(conn, row, actor):
+     with conn.cursor() as cur:
+diff --git a/app/services/master_shift_service.py b/app/services/master_shift_service.py
+--- a/app/services/master_shift_service.py
++++ b/app/services/master_shift_service.py
+@@ -1,10 +1,10 @@
+ """Safe first increment: only unreferenced master shifts can change in place."""
+ from dataclasses import dataclass
+ from datetime import date
+ from . import scheduling_management_service as management
+-from .scheduling_rules import ShiftWindow, validate_normal_shift
++from .scheduling_rules import ShiftWindow, validate_normal_shift, format_shift_clock
+ from ..repositories import master_shift_repo as repo
+ from ..utils.permissions import require_role
+ 
+ 
+ @dataclass(frozen=True)
+@@ -58,10 +58,10 @@
+             raise management.ManagementError('Nama shift sudah digunakan.')
+         active = not deactivate
+         if (name, start, end, active) == (fresh['name'], fresh['start_time'], fresh['end_time'], fresh['is_active']):
+             return False
+         repo.update(conn, fresh['id'], name, start, end, active)
+-        reason = (f"Master: {fresh['name']} {fresh['start_time']:%H:%M}–{fresh['end_time']:%H:%M} "
+-                  f"-> {name} {start:%H:%M}–{end:%H:%M}; aktif={active}")
++        reason = (f"Master: {fresh['name']} {fresh['start_time']:%H:%M}–{format_shift_clock(fresh['end_time'],end=True)} "
++                  f"-> {name} {start:%H:%M}–{format_shift_clock(end,end=True)}; aktif={active}")
+         management.repo.audit(conn, session.user_id, 'UPDATE', 'shifts', fresh['id'], reason)
+         management.pub.notify_admin(conn)
+     return True
+diff --git a/app/ui/admin_master_shift.py b/app/ui/admin_master_shift.py
+--- a/app/ui/admin_master_shift.py
++++ b/app/ui/admin_master_shift.py
+@@ -1,7 +1,9 @@
+ """Approved master-shift navigation; CLI-VISUAL-002 table layout."""
+-from datetime import time
++from datetime import date
++from .shift_clock import parse_form_clock
++from ..services.scheduling_rules import ShiftWindow, validate_normal_shift, format_shift_clock
+ from .admin_schedule_layout import schedule_page as Page
+ from .admin_workspace import Field
+ from ..services import master_shift_service as master
+ from ..services import scheduling_management_service as management
+ 
+@@ -12,11 +14,11 @@
+ 
+ 
+ def master_page(shifts, notice=''):
+     shifts = sorted(shifts, key=lambda s: (s['start_time'], s['id']))
+     rows = {s['id']: (i, dict(name=s['name'], start=f"{s['start_time']:%H:%M}",
+-        end=f"{s['end_time']:%H:%M}", status='Aktif' if s['is_active'] else 'Nonaktif'))
++        end=format_shift_clock(s['end_time'],end=True), status='Aktif' if s['is_active'] else 'Nonaktif'))
+         for i, s in enumerate(shifts, 1)}
+     metrics = [('Pilihan shift', len(shifts), 'class:number'),
+                ('Aktif', sum(s['is_active'] for s in shifts), 'class:success')]
+     return Page('MASTER SHIFT', cards=[('PILIHAN JAM', [])], card_metrics={0:metrics},
+                 table_columns=COLUMNS if rows else [], table_rows=rows,
+@@ -45,11 +47,11 @@
+         notice = ''
+         while True:
+             data = await self.parent.call(master.detail, shift_id)
+             s = data.shift
+             lines = [f"Nama: {s['name']}", f"Mulai: {s['start_time']:%H:%M}",
+-                     f"Selesai: {s['end_time']:%H:%M}",
++                     f"Selesai: {format_shift_clock(s['end_time'],end=True)}",
+                      'Status: '+('Aktif' if s['is_active'] else 'Nonaktif')]
+             choices = []
+             if data.editable and s['is_active']:
+                 choices.extend([('edit','Edit master shift'),('disable','Nonaktifkan shift')])
+             elif not data.editable:
+@@ -72,20 +74,21 @@
+                     notice = 'Master shift berhasil dinonaktifkan.'
+ 
+     async def form(self, old):
+         fields = [Field('name','Nama shift',old['name'] if old else ''),
+                   Field('start','Jam mulai HH:MM',f"{old['start_time']:%H:%M}" if old else '07:00'),
+-                  Field('end','Jam selesai HH:MM',f"{old['end_time']:%H:%M}" if old else '12:00')]
++                  Field('end','Jam selesai HH:MM',format_shift_clock(old['end_time'],end=True) if old else '12:00')]
+         v = await self.view.form('EDIT MASTER SHIFT' if old else 'TAMBAH SHIFT',fields)
+         if v is None:
+             return ''
+-        start,end = time.fromisoformat(v['start'].strip()),time.fromisoformat(v['end'].strip())
+-        lines = [v['name'], f'{start:%H:%M}–{end:%H:%M} WIB',
+-                 'Saat ini jam operasional 07:00–21:30. Belum mendukung lintas malam.',
++        start,end = parse_form_clock(v['start']),parse_form_clock(v['end'],end=True)
++        validate_normal_shift(ShiftWindow(date(2000,1,1),start,end))
++        lines = [v['name'], f'{start:%H:%M}–{format_shift_clock(end,end=True)} WIB',
++                 'Rentang 00:00–24:00; shift tidak boleh melewati batas tanggal.',
+                  'Tidak mengubah jadwal yang sudah tersimpan.']
+         if old:
+-            lines.insert(0,f"Sebelumnya: {old['name']} · {old['start_time']:%H:%M}–{old['end_time']:%H:%M}")
++            lines.insert(0,f"Sebelumnya: {old['name']} · {old['start_time']:%H:%M}–{format_shift_clock(old['end_time'],end=True)}")
+         if not await self.parent.confirm('KONFIRMASI SHIFT',lines):
+             return ''
+         if old:
+             changed = await self.parent.call(master.change,old,v['name'],start,end,confirmed=True)
+             return 'Master shift berhasil diperbarui.' if changed else 'Tidak ada perubahan.'
+diff --git a/app/ui/admin_shift_time_edit.py b/app/ui/admin_shift_time_edit.py
+--- a/app/ui/admin_shift_time_edit.py
++++ b/app/ui/admin_shift_time_edit.py
+@@ -1,36 +1,34 @@
+ """Dedicated form; return to existing shift menu after one confirmation."""
+-from datetime import datetime
++from .shift_clock import parse_form_clock
++from ..services.scheduling_rules import ShiftWindow, validate_normal_shift, format_shift_clock
+ from .admin_workspace import Field
+ from .admin_schedule_layout import schedule_page as Page
+ from ..services import shift_time_edit_service as service
+ 
+ BACK=('back','Kembali')
+ 
+ 
+ async def edit(controller, shift, breadcrumb):
+     result=await controller.view.form('UBAH JAM SHIFT',[
+         Field('start','Jam mulai (HH:MM)',f'{shift.start:%H:%M}'),
+-        Field('end','Jam selesai (HH:MM)',f'{shift.end:%H:%M}')])
++        Field('end','Jam selesai (HH:MM)',format_shift_clock(shift.end,end=True))])
+     if result is None:return
+     try:
+-        times=[]
+-        for key in ('start','end'):
+-            value=result[key].strip()
+-            parsed=datetime.strptime(value,'%H:%M').time()
+-            if parsed.strftime('%H:%M')!=value:raise ValueError('Gunakan format HH:MM.')
+-            times.append(parsed)
+-        plan=await controller.parent.call(service.preview,shift.day,shift.daily_id,*times)
++        start = parse_form_clock(result['start'])
++        end = parse_form_clock(result['end'],end=True)
++        validate_normal_shift(ShiftWindow(shift.day,start,end))
++        plan=await controller.parent.call(service.preview,shift.day,shift.daily_id,start,end)
+         i=plan.impact
+         # Protect against a stale form opened before another admin's edit.
+         if (i.old.start_time,i.old.end_time)!=(shift.start,shift.end):
+             raise ValueError('Jam lama berubah. Buka ulang shift.')
+     except ValueError as exc:
+         await controller.view.menu(Page('JAM BELUM DIUBAH',notice=str(exc),choices=[BACK],breadcrumb=breadcrumb));return
+     lines=[f'{shift.day:%d/%m/%Y} · {shift.label}',
+-        f'Lama: {i.old.start_time:%H:%M}–{i.old.end_time:%H:%M}',
+-        f'Baru: {i.new.start_time:%H:%M}–{i.new.end_time:%H:%M}',
++        f'Lama: {i.old.start_time:%H:%M}–{format_shift_clock(i.old.end_time,end=True)}',
++        f'Baru: {i.new.start_time:%H:%M}–{format_shift_clock(i.new.end_time,end=True)}',
+         f'{len(i.assignment_ids)} penugasan tetap menggunakan identitas yang sama.',
+         'Master, rutin, fasilitas dan tanggal lain tidak berubah.']
+     choices=[('confirm','Simpan perubahan'),BACK] if plan.valid else [BACK]
+     action=await controller.view.menu(Page('PERIKSA PERUBAHAN JAM',cards=[('RINGKASAN',lines)],
+         notice='; '.join(plan.blockers) if not plan.valid else '',choices=choices,breadcrumb=breadcrumb))
+diff --git a/app/ui/shift_clock.py b/app/ui/shift_clock.py
+new file mode 100644
+--- /dev/null
++++ b/app/ui/shift_clock.py
+@@ -0,0 +1,12 @@
++"""Minute-precision shift form input; 24:00 is end-only."""
++from ..services.scheduling_rules import parse_shift_clock, format_shift_clock, SchedulingRuleError
++
++
++def parse_form_clock(value: str, *, end: bool = False):
++    if not isinstance(value, str):
++        raise SchedulingRuleError('Gunakan format HH:MM.')
++    value = value.strip()
++    parsed = parse_shift_clock(value, end=end)
++    if format_shift_clock(parsed,end=end) != value:
++        raise SchedulingRuleError('Gunakan format HH:MM.')
++    return parsed

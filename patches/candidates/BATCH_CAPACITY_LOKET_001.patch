@@ -1,0 +1,540 @@
+diff --git a/app/repositories/loket_repo.py b/app/repositories/loket_repo.py
+--- a/app/repositories/loket_repo.py
++++ b/app/repositories/loket_repo.py
+@@ -89,17 +89,44 @@
+         return int(cur.fetchone()[0])
+ 
+ 
+-def issue_ticket(connection, category: str, attendance_id: int, counter_id: int):
+-    """Panggil fungsi sekali; jangan `(func()).*` yang bisa memanggil ulang."""
+-    with connection.cursor() as cur:
+-        cur.execute("SELECT id,service_date,daily_number,category "
+-                    "FROM sirasa.issue_counter_ticket(%s,%s,%s)",
+-                    (category, attendance_id, counter_id))
+-        record = cur.fetchone()
++def capacity_lock(connection):
++    with connection.cursor() as cur:
++        cur.execute("SELECT sirasa.capacity_lock_rev006()")
++
++
++def capacity_choices(connection, attendance_id):
++    """Read-only quote; final check is inside the serialized SQL issuer."""
++    with connection.cursor() as cur:
++        cur.execute("""SELECT c.id,c.name,q.loket_free,q.poli_free,q.doctor_free,q.free_slots,q.reason
++          FROM sirasa.attendances a JOIN sirasa.duty_assignments d ON d.id=a.assignment_id
++          CROSS JOIN sirasa.clinics c
++          CROSS JOIN LATERAL sirasa.capacity_quote_rev006(d.work_date,d.shift_id,c.id) q
++          WHERE a.id=%s AND c.is_active ORDER BY c.name,c.id""", (attendance_id,))
++        return _records(cur)
++
++
++def issue_ticket(connection, category: str, attendance_id: int, counter_id: int, clinic_id: int):
++    """Call the issuer exactly once; destination and reservation are atomic."""
++    with connection.cursor() as cur:
++        cur.execute("SELECT t.id,t.service_date,t.daily_number,t.category, "
++                    "(SELECT name FROM sirasa.clinics WHERE id=%s) AS clinic_name "
++                    "FROM sirasa.issue_counter_ticket(%s,%s,%s,%s) t",
++                    (clinic_id, category, attendance_id, counter_id, clinic_id))
++        record = _one(cur)
+         if record is None:
+             raise RuntimeError("Penerbitan tiket tidak menghasilkan data.")
+-        return dict(zip(("id", "service_date", "daily_number", "category"), record))
+-
++        return record
++
++
++def reserved_destination(connection, ticket_id: int, service_date):
++    """An immutable ticket reservation pins clinic AND session; never re-select a doctor shift."""
++    with connection.cursor() as cur:
++        cur.execute("""SELECT s.clinic_id,c.name,s.id AS session_id
++          FROM sirasa.ticket_capacity_reservations r JOIN sirasa.tickets t ON t.id=r.ticket_id
++          JOIN sirasa.clinic_sessions s ON s.id=r.clinic_session_id JOIN sirasa.clinics c ON c.id=s.clinic_id
++          WHERE t.id=%s AND t.service_date=%s AND s.service_date=t.service_date AND t.final_status='AKTIF'""",
++          (ticket_id,service_date))
++        return _one(cur)
+ 
+ def log_action(connection, user_id: int, action: str, entity: str,
+                entity_id: int, reason: str) -> None:
+diff --git a/app/services/loket_service.py b/app/services/loket_service.py
+--- a/app/services/loket_service.py
++++ b/app/services/loket_service.py
+@@ -75,6 +75,7 @@
+     service_date: date
+     category: str
+     counter_name: str
++    clinic_name: str = ""
+ 
+     @property
+     def display_number(self) -> str:
+@@ -168,21 +169,23 @@
+         return True
+ 
+ 
+-def issue_ticket(session: UserSession, assignment_id: int, category: str) -> Ticket:
+-    """Terbitkan satu tiket harian untuk kategori Reguler/Prioritas."""
++def issue_ticket(session: UserSession, assignment_id: int, category: str, clinic_id: int) -> Ticket:
++    """Terbitkan tiket harian dengan reservasi tujuan atomik."""
+     _require_loket(session)
+     assignment_id = _pastikan_id_positif(assignment_id, "Penugasan")
+     if category not in CATEGORIES:
+         raise LoketValidationError("Kategori harus Reguler atau Prioritas.")
+-    with open_connection(load_settings()) as conn:
+-        duty = _pastikan_loket_siap(conn, session, assignment_id)
+-        result = repo.issue_ticket(conn, category, duty.attendance_id, duty.counter_id)
++    clinic_id = _pastikan_id_positif(clinic_id, "Poli")
++    with open_connection(load_settings()) as conn:
++        repo.capacity_lock(conn)
++        duty = _pastikan_loket_siap(conn, session, assignment_id)
++        result = repo.issue_ticket(conn, category, duty.attendance_id, duty.counter_id, clinic_id)
+         if result["service_date"] != duty.work_date:
+             raise LoketValidationError("Tanggal tiket berbeda dari penugasan; transaksi dibatalkan.")
+         repo.log_action(conn, session.user_id, "LOKET_ISSUE_TICKET", "tickets",
+-                        int(result["id"]), f"Tiket {category} dari {duty.counter_code}")
++                        int(result["id"]), f"Tiket {category} dari {duty.counter_code}; Poli {clinic_id}")
+         return Ticket(int(result["daily_number"]), result["service_date"],
+-                      result["category"], duty.counter_name)
++                      result["category"], duty.counter_name, result["clinic_name"])
+ 
+ 
+ def queue_status(session: UserSession, assignment_id: int) -> dict[str, Any]:
+@@ -377,6 +380,35 @@
+         return int(row["daily_number"])
+ 
+ 
++def list_capacity_destinations(session: UserSession, assignment_id: int):
++    """Preview remaining shared quota; never writes or promises a slot."""
++    _require_loket(session)
++    assignment_id = _pastikan_id_positif(assignment_id, "Penugasan")
++    with open_connection(load_settings()) as conn:
++        repo.readonly_snapshot(conn)
++        duty = _periksa_penugasan_loket(conn, session, assignment_id, lock=False)
++        if not duty.can_work:
++            raise LoketValidationError("Petugas belum siap menerbitkan tiket.")
++        return repo.capacity_choices(conn, duty.attendance_id)
++
++
++def registration_destination(session: UserSession, assignment_id: int):
++    """Read-only locked destination of the currently registered ticket."""
++    _require_loket(session)
++    with open_connection(load_settings()) as conn:
++        repo.readonly_snapshot(conn)
++        duty = _periksa_penugasan_loket(conn, session, _pastikan_id_positif(assignment_id, "Penugasan"), lock=False)
++        if not duty.can_work:
++            raise LoketValidationError("Petugas belum siap mendaftar.")
++        entry = repo.current_entry(conn, duty.counter_id, duty.work_date)
++        if entry is None or entry['status'] != 'DILAYANI':
++            raise LoketValidationError("Tidak ada pendaftaran yang sedang diproses.")
++        destination = repo.reserved_destination(conn, int(entry['ticket_id']), entry['service_date'])
++        if destination is None:
++            raise LoketValidationError("Reservasi tiket tidak ditemukan. Hubungi Admin; tiket tidak dibatalkan otomatis.")
++        return int(destination['clinic_id']), destination['name']
++
++
+ def list_clinics(session: UserSession, assignment_id: int):
+     """Ambil pilihan Poli aktif untuk pendaftaran pasien."""
+     _require_loket(session)
+@@ -409,25 +441,18 @@
+     conn, entry: dict, counter_service_id: int,
+     simulated_nik: str, full_name: str, clinic_id: int,
+ ) -> int:
+-    """Buat/cari pasien simulasi, sesi Poli, dan kunjungan dalam satu transaksi."""
+-    doctor_shift = repo.current_doctor_shift(conn, clinic_id, entry['service_date'])
+-    if doctor_shift is None:
+-        raise LoketValidationError("Belum ada Dokter yang dijadwalkan pada Poli ini sekarang.")
++    """Honor accepted reservation even if new-ticket capacity has fallen to zero."""
++    reserved = repo.reserved_destination(conn, int(entry['ticket_id']), entry['service_date'])
++    if reserved is None:
++        raise LoketValidationError("Reservasi tiket tidak ditemukan. Hubungi Admin.")
++    if int(reserved['clinic_id']) != clinic_id:
++        raise LoketValidationError("Poli tujuan sudah dikunci oleh reservasi tiket.")
+     try:
+         patient_id = repo.upsert_patient(conn, simulated_nik, full_name)
+     except ValueError as exc:
+         raise LoketValidationError(str(exc)) from exc
+-    try:
+-        clinic_session_id = repo.get_or_create_clinic_session(
+-            conn, clinic_id, int(doctor_shift[0]), entry['service_date']
+-        )
+-    except ValueError as exc:
+-        raise LoketValidationError(str(exc)) from exc
+-    return repo.enter_clinic(
+-        conn, counter_service_id, int(entry["ticket_id"]),
+-        patient_id, clinic_id, clinic_session_id,
+-    )
+-
++    return repo.enter_clinic(conn, counter_service_id, int(entry['ticket_id']),
++                             patient_id, clinic_id, int(reserved['session_id']))
+ 
+ def complete_registration(session: UserSession, assignment_id: int,
+                           simulated_nik: str, name: str, clinic_id: int) -> int:
+@@ -442,6 +467,7 @@
+     clinic_id = _pastikan_id_positif(clinic_id, "Poli")
+     full_name = _validasi_data_pasien_demo(simulated_nik, name)
+     with open_connection(load_settings()) as conn:
++        repo.capacity_lock(conn)
+         duty = _pastikan_loket_siap(conn, session, assignment_id)
+         entry, counter_service_id = _periksa_pendaftaran_berjalan(conn, duty)
+         visit_id = _daftarkan_pasien_ke_poli(
+diff --git a/app/ui/menu_loket.py b/app/ui/menu_loket.py
+--- a/app/ui/menu_loket.py
++++ b/app/ui/menu_loket.py
+@@ -203,6 +203,7 @@
+     if ticket:
+         receipt = [line(ticket.display_number, 'number'), line(ticket.category, 'title'),
+                    line(f'{ticket.counter_name} · {date_label(ticket.service_date)}'),
++                   line('Poli tujuan: ' + ticket.clinic_name),
+                    line('Simpan nomor hingga pelayanan selesai.', 'muted')]
+         last = info['last_number']
+         if last and last != ticket.number:
+@@ -300,11 +301,23 @@
+             action, info = await self.live('02 / Penerbitan Tiket', load, retained=receipt)
+             if action in (None, 'back'):
+                 return
+-            if not await self.confirm('Konfirmasi Penerbitan', monitor(info, tickets=True),
+-                                      f'Terbitkan satu tiket {action.title()}?'):
+-                continue
+             try:
+-                ticket = await self.read(loket.issue_ticket, duty.assignment_id, action)
++                destinations = await self.read(loket.list_capacity_destinations, duty.assignment_id)
++                available = {r['id']: r for r in destinations if r['free_slots'] > 0}
++                details = [line(f"{r['name']}: {r['free_slots']} slot" + (f" — {r['reason']}" if not r['free_slots'] else ''),
++                                'muted' if not r['free_slots'] else 'success') for r in destinations]
++                if not available:
++                    notice, failed = 'Tidak ada kapasitas tiket baru. ' + ('; '.join(dict.fromkeys(r['reason'] for r in destinations)) or 'Poli belum tersedia.'), True
++                    continue
++                chosen, _ = await self.view.menu(Page('Pilih Poli Tujuan', details + [line('Kapasitas diperiksa ulang saat konfirmasi.', 'muted')],
++                    [Choice(f"{r['name']} · {r['free_slots']} slot", r['id']) for r in available.values()] + [BACK]))
++                if chosen not in available:
++                    continue
++                target = available[chosen]
++                if not await self.confirm('Konfirmasi Penerbitan', monitor(info, tickets=True) + [line('Poli tujuan: ' + target['name'])],
++                                          f'Terbitkan satu tiket {action.title()}?'):
++                    continue
++                ticket = await self.read(loket.issue_ticket, duty.assignment_id, action, chosen)
+                 notice, failed = 'Tiket berhasil diterbitkan. Pilih kategori untuk pasien berikutnya.', False
+             except ERRORS as exc:
+                 notice, failed = message(exc), True
+@@ -379,24 +392,27 @@
+ 
+     async def registration(self, duty, info):
+         c = info['current']
+-        values, selected, notice = ['', ''], None, ''
+-        clinics = await self.read(loket.list_clinics, duty.assignment_id)
+-        if not clinics:
+-            return '', 'Belum ada Poli aktif. Hubungi Admin.', True
+-        names = dict(clinics)
++        values, notice = ['', ''], ''
++        try:
++            selected, target_name = await self.read(loket.registration_destination, duty.assignment_id)
++        except AccessDenied:
++            raise
++        except ERRORS as exc:
++            return '', message(exc), True
++        names = {selected: target_name}
+         while True:
+-            result = await self.view.form('Pendaftaran Pasien', patient_lines(c) + stage_lines(2) + [line('Gunakan identitas fiktif enam digit, bukan NIK asli.', 'muted')],
+-                [('ID pasien (6 digit)', values[0]), ('Nama lengkap pasien', values[1])],
+-                clinics=clinics, selected=selected, notice=notice)
++            result = await self.view.form('Pendaftaran Pasien', patient_lines(c) + stage_lines(2) + [line('Gunakan identitas fiktif enam digit, bukan NIK asli.', 'muted'),
++                line('Poli tujuan: ' + target_name + ' (terkunci)', 'title')],
++                [('ID pasien (6 digit)', values[0]), ('Nama lengkap pasien', values[1])], notice=notice)
+             if result is None:
+                 return '', 'Pengisian ditutup. Pendaftaran masih aktif.', False
+-            values, selected = result
+-            # Validasi bisnis tetap di service. Pemeriksaan kecil di UI untuk bantuan input.
+-            if len(values[0]) != 6 or not values[0].isascii() or not values[0].isdigit() or not 2 <= len(values[1].strip()) <= 120 or selected not in names:
+-                notice = 'Isi ID tepat 6 digit, nama 2–120 karakter dan pilih Poli.'
++            values, _ = result
++            if len(values[0]) != 6 or not values[0].isascii() or not values[0].isdigit() or not 2 <= len(values[1].strip()) <= 120:
++                notice = 'Isi ID tepat 6 digit dan nama 2–120 karakter.'
+                 continue
++
+             lines = patient_lines(c) + stage_lines(2) + [line('ID pasien : ' + values[0]), line('Nama      : ' + values[1]),
+-                      line('Poli      : ' + names[selected]), line('Kapasitas akan divalidasi oleh sistem.', 'muted')]
++                      line('Poli      : ' + names[selected]), line('Kapasitas sudah direservasi saat penerbitan tiket.', 'muted')]
+             if not await self.confirm('Konfirmasi Pendaftaran', lines, 'Simpan pendaftaran ini?'):
+                 continue
+             try:
+diff --git a/app/ui/loket_workspace.py b/app/ui/loket_workspace.py
+--- a/app/ui/loket_workspace.py
++++ b/app/ui/loket_workspace.py
+@@ -630,7 +630,7 @@
+         Tidak melakukan polling di form. Nilai dikembalikan untuk validasi service.
+         """
+         self.title = title
+-        self.footer = 'Tab / Shift+Tab Pindah | Panah Pilih Poli | Enter Pilih | Esc Batal pengisian'
++        self.footer = ('Tab / Shift+Tab Pindah | Panah Pilih Poli | Enter Pilih | Esc Batal pengisian' if clinics else 'Tab / Shift+Tab Pindah | Enter Pilih | Esc Batal pengisian')
+         self.mode = 'form'
+         self.motion.announce('')
+         self.motion.clear_metrics()
+diff --git a/app/services/schema_contract.py b/app/services/schema_contract.py
+--- a/app/services/schema_contract.py
++++ b/app/services/schema_contract.py
+@@ -11,7 +11,7 @@
+     "daily_shifts", "scheduling_periods", "doctor_clinic_eligibility",
+     "operational_day_overrides", "operational_weekly_demands",
+     "routine_service_policies", "routine_service_policy_shifts", "staff_unavailability",
+-    "operational_holidays", "operational_holiday_replan_details",
++    "operational_holidays", "operational_holiday_replan_details", "ticket_capacity_reservations",
+ })
+ 
+ EXPECTED_VIEWS = frozenset({
+@@ -42,6 +42,9 @@
+     "guard_holiday_detail_rev006", "capture_holiday_detail_rev006",
+     "holiday_replan_candidates_rev006", "validate_holiday_replan_rev006",
+     "guard_holiday_replan_completion_rev006",
++    "capacity_lock_rev006", "capacity_units_rev006", "capacity_quote_rev006",
++    "capacity_loket_context_rev006", "guard_capacity_reservation_rev006",
++    "require_capacity_reservation_rev006", "guard_reserved_identity_rev006",
+     "lock_holiday_day_rev006", "holiday_opening_rev006", "holiday_cancel_clear_rev006",
+ })
+ 
+@@ -62,6 +65,8 @@
+     "check_holiday_completion_rev006",
+     "check_holiday_detail_rev006", "capture_holiday_detail_rev006",
+     "check_holiday_replan_completion_rev006",
++    "check_capacity_reservation_rev006", "require_capacity_reservation_rev006",
++    "guard_reserved_ticket_rev006", "guard_reserved_session_rev006", "guard_reserved_visit_rev006",
+     "block_holiday_override_rev006", "block_holiday_session_rev006", "block_holiday_ticket_rev006",
+     "block_holiday_attendance_rev006",
+ })
+diff --git a/tests/test_rev006_release_integration_001.py b/tests/test_rev006_release_integration_001.py
+--- a/tests/test_rev006_release_integration_001.py
++++ b/tests/test_rev006_release_integration_001.py
+@@ -49,7 +49,7 @@
+ 
+ 
+ def test_schema_contract_requires_rev006_objects():
+-    assert len(contract.EXPECTED_TABLES)==35
++    assert len(contract.EXPECTED_TABLES)==36
+     assert {'daily_shifts','routine_service_policy_shifts','scheduling_periods'}<=contract.EXPECTED_TABLES
+     assert {'effective_shift_window_004b3','schedule_week_gap_rev006','guard_daily_shift_01g2a','require_loket_ticket_024h'}<=contract.EXPECTED_FUNCTIONS
+     assert 'require_loket_ticket_024h' in contract.EXPECTED_TRIGGERS
+diff --git a/tests/test_loket_service.py b/tests/test_loket_service.py
+--- a/tests/test_loket_service.py
++++ b/tests/test_loket_service.py
+@@ -48,8 +48,9 @@
+     monkeypatch.setattr(s.repo, "list_duties", lambda *a: [duty()])
+     monkeypatch.setattr(s.repo, "lock_attendance", lambda *a: ("AKTIF", None))
+     monkeypatch.setattr(s.repo, "insert_checkin", lambda *a: 81)
+-    monkeypatch.setattr(s.repo, "issue_ticket", lambda c,cat,aid,cid:
+-                        {"id": 10, "daily_number": 1, "category": cat,
++    monkeypatch.setattr(s.repo, "capacity_lock", lambda *a: None)
++    monkeypatch.setattr(s.repo, "issue_ticket", lambda c,cat,aid,cid,clinic:
++                        {"id": 10, "daily_number": 1, "category": cat, "clinic_name": "Poli Umum",
+                          "service_date": SERVICE_DAY})
+     monkeypatch.setattr(s.repo, "log_action", lambda *a: logs.append(a))
+     monkeypatch.setattr(s.repo, "queue_control_for_update", lambda *a: (1, 0))
+@@ -61,7 +62,7 @@
+ 
+ def test_role_bukan_loket_ditolak_sebelum_koneksi(env):
+     with pytest.raises(AccessDenied):
+-        s.issue_ticket(ADMIN, 5, "REGULER")
++        s.issue_ticket(ADMIN, 5, "REGULER", 11)
+     assert not env[0].entered
+ 
+ 
+@@ -76,7 +77,7 @@
+ 
+ 
+ def test_tiket_diterbitkan_lewat_loket_dan_audit(env):
+-    ticket = s.issue_ticket(STAFF, 5, "PRIORITAS")
++    ticket = s.issue_ticket(STAFF, 5, "PRIORITAS", 11)
+     assert ticket.display_number == "001"
+     assert ticket.counter_name == "Loket 1"
+     assert env[1][0][2:5] == ("LOKET_ISSUE_TICKET", "tickets", 10)
+@@ -86,7 +87,7 @@
+ @pytest.mark.parametrize("category", ["VIP", "", "reguler", None])
+ def test_kategori_tidak_valid_sebelum_koneksi(env, category):
+     with pytest.raises(s.LoketValidationError):
+-        s.issue_ticket(STAFF, 5, category)
++        s.issue_ticket(STAFF, 5, category, 11)
+     assert not env[0].entered
+ 
+ 
+@@ -96,7 +97,7 @@
+ def test_tidak_boleh_penerbitan_di_luar_tugas(env, monkeypatch, change):
+     monkeypatch.setattr(s.repo, "lock_duty", lambda *a: duty(**change))
+     with pytest.raises(s.LoketValidationError):
+-        s.issue_ticket(STAFF, 5, "REGULER")
++        s.issue_ticket(STAFF, 5, "REGULER", 11)
+ 
+ 
+ def test_checkin_sesuai_tugas(env, monkeypatch):
+@@ -239,21 +240,22 @@
+     monkeypatch.setattr(s.repo, "current_entry", lambda *a, **k:
+                         {"queue_id":8,"ticket_id":9,"daily_number":3,"status":"DILAYANI","service_date":SERVICE_DAY})
+     monkeypatch.setattr(s.repo, "service_for_update", lambda *a: (30,"SEDANG_PROSES"))
+-    monkeypatch.setattr(s.repo, "current_doctor_shift", lambda *a: (1,"Pagi"))
++    monkeypatch.setattr(s.repo, "reserved_destination", lambda *a: dict(clinic_id=11,name="Poli Umum",session_id=55))
++    monkeypatch.setattr(s.repo, "current_doctor_shift", lambda *a: pytest.fail("Tidak boleh memilih shift ulang"))
+     monkeypatch.setattr(s.repo, "upsert_patient", lambda *a: 22)
+-    monkeypatch.setattr(s.repo, "get_or_create_clinic_session", lambda *a: 55)
++    monkeypatch.setattr(s.repo, "get_or_create_clinic_session", lambda *a: pytest.fail("Sesi sudah direservasi"))
+     visits=[]
+     monkeypatch.setattr(s.repo, "enter_clinic", lambda *a: visits.append(a) or 60)
+     assert s.complete_registration(STAFF, 5, "123456", "Pasien Demo", 11) == 3
+     assert len(visits)==1 and visits[0][1:]==(30,9,22,11,55)
+ 
+ 
+-def test_pendaftaran_tanpa_dokter_ditolak(env, monkeypatch):
++def test_pendaftaran_tanpa_reservasi_ditolak(env, monkeypatch):
+     monkeypatch.setattr(s.repo, "current_entry", lambda *a, **k:
+                         {"queue_id":8,"ticket_id":9,"status":"DILAYANI","service_date":SERVICE_DAY})
+     monkeypatch.setattr(s.repo, "service_for_update", lambda *a: (30,"SEDANG_PROSES"))
+-    monkeypatch.setattr(s.repo, "current_doctor_shift", lambda *a: None)
+-    with pytest.raises(s.LoketValidationError,match="Dokter"):
++    monkeypatch.setattr(s.repo, "reserved_destination", lambda *a: None)
++    with pytest.raises(s.LoketValidationError,match="Reservasi"):
+         s.complete_registration(STAFF, 5, "123456", "Demo", 11)
+ 
+ 
+@@ -262,7 +264,7 @@
+         raise RuntimeError("Audit gagal")
+     monkeypatch.setattr(s.repo,"log_action",fail)
+     with pytest.raises(RuntimeError,match="Audit gagal"):
+-        s.issue_ticket(STAFF,5,"REGULER")
++        s.issue_ticket(STAFF, 5, "REGULER", 11)
+     assert env[0].exit_args[0] is RuntimeError
+ 
+ 
+@@ -277,14 +279,14 @@
+ def test_rev006_missing_duty_date_still_rejected(env,monkeypatch):
+     monkeypatch.setattr(s.repo,'lock_duty',lambda *a:duty(work_date=None))
+     with pytest.raises(s.LoketValidationError,match='Tanggal penugasan'):
+-        s.issue_ticket(STAFF,5,'REGULER')
++        s.issue_ticket(STAFF, 5, 'REGULER', 11)
+     assert not env[1]
+ 
+ 
+ def test_rev006_wrong_ticket_date_rolls_back(env,monkeypatch):
+     monkeypatch.setattr(s.repo,'issue_ticket',lambda *a:dict(id=10,daily_number=1,category='REGULER',service_date=SERVICE_DAY+timedelta(days=1)))
+     with pytest.raises(s.LoketValidationError,match='Tanggal tiket berbeda'):
+-        s.issue_ticket(STAFF,5,'REGULER')
++        s.issue_ticket(STAFF, 5, 'REGULER', 11)
+     assert not env[1] and env[0].exit_args[0] is s.LoketValidationError
+ 
+ 
+@@ -297,3 +299,29 @@
+     with pytest.raises(s.LoketValidationError,match='Belum ada'):
+         s.call_next(STAFF,5)
+     assert seen==[SERVICE_DAY,SERVICE_DAY]
++
++
++
++def test_capacity_destination_mismatch_before_patient_write(env,monkeypatch):
++    monkeypatch.setattr(s.repo,'current_entry',lambda *a,**k:dict(queue_id=8,ticket_id=9,status='DILAYANI',service_date=SERVICE_DAY))
++    monkeypatch.setattr(s.repo,'service_for_update',lambda *a:(30,'SEDANG_PROSES'))
++    monkeypatch.setattr(s.repo,'reserved_destination',lambda *a:dict(clinic_id=11,name='Poli Umum',session_id=55))
++    monkeypatch.setattr(s.repo,'upsert_patient',lambda *a:pytest.fail('Wrong destination mutated patient'))
++    with pytest.raises(s.LoketValidationError,match='dikunci'):
++        s.complete_registration(STAFF,5,'123456','Pasien Demo',12)
++    assert not env[1]
++
++
++def test_capacity_issue_requires_destination(env):
++    with pytest.raises(s.LoketValidationError,match='Poli'):
++        s.issue_ticket(STAFF,5,'REGULER',None)
++    assert not env[0].entered
++
++
++def test_capacity_lock_precedes_duty_lock(env,monkeypatch):
++    seen=[]
++    monkeypatch.setattr(s.repo,'capacity_lock',lambda *a:seen.append('capacity'))
++    monkeypatch.setattr(s.repo,'lock_duty',lambda *a:seen.append('duty') or duty())
++    monkeypatch.setattr(s.repo,'issue_ticket',lambda c,cat,aid,cid,clinic:seen.append(('issue',clinic)) or dict(id=10,daily_number=1,category=cat,service_date=SERVICE_DAY,clinic_name='Poli Umum'))
++    result=s.issue_ticket(STAFF,5,'REGULER',11)
++    assert seen==['capacity','duty',('issue',11)] and result.clinic_name=='Poli Umum'
+diff --git a/tests/test_loket_repo.py b/tests/test_loket_repo.py
+--- a/tests/test_loket_repo.py
++++ b/tests/test_loket_repo.py
+@@ -28,7 +28,7 @@
+ 
+ 
+ def test_list_duties_hanya_loket():
+-    row = (5, 4, "L01", "Loket 1", 1, "Pagi", time(8), time(12), "LOKET",
++    row = (5, 4, "L01", "Loket 1", 1, "Pagi", time(8), "12:00:00", "LOKET",
+            True, True, True, True, None, None, None)
+     c = FakeConnection([row])
+     result = r.list_duties(c, 42)
+@@ -41,13 +41,14 @@
+ 
+ 
+ def test_penerbitan_nomor_hanya_sekali():
+-    c = FakeConnection([(99, date(2026,11,16), 1, "REGULER")])
+-    result = r.issue_ticket(c, "REGULER", 77, 4)
++    c = FakeConnection([(99, date(2026,11,16), 1, "REGULER", "Poli Umum")])
++    c.cur.description=[type("Col", (), {"name": x}) for x in ("id","service_date","daily_number","category","clinic_name")]
++    result = r.issue_ticket(c, "REGULER", 77, 4, 3)
+     assert result["daily_number"]==1
+     assert len(c.cur.queries)==1
+     sql,args = c.cur.queries[0]
+-    assert "sirasa.issue_counter_ticket(%s,%s,%s)" in sql
+-    assert args == ("REGULER",77,4)
++    assert "sirasa.issue_counter_ticket(%s,%s,%s,%s)" in sql and result["clinic_name"]=="Poli Umum"
++    assert args == (3,"REGULER",77,4,3)
+ 
+ 
+ def test_checkin_parameterized():
+@@ -58,13 +59,13 @@
+ 
+ def test_antrean_ambil_kategori_dari_parameter():
+     c=FakeConnection([])
+-    assert r.next_waiting(c, 1, "PRIORITAS") is None
++    assert r.next_waiting(c, 1, "PRIORITAS", date(2026,11,16)) is None
+     sql,args = c.cur.queries[0]
+     assert "FOR UPDATE OF qe" in sql
+-    assert args == (1,"PRIORITAS")
++    assert args == (1,"PRIORITAS",date(2026,11,16))
+ 
+ 
+ def test_kontrol_antrean_memakai_for_update():
+     c=FakeConnection([(1,0)])
+-    assert r.queue_control_for_update(c)==(1,0)
++    assert r.queue_control_for_update(c,date(2026,11,16))==(1,0)
+     assert "FOR UPDATE" in c.cur.queries[0][0]
+diff --git a/tests/workspace_fakes.py b/tests/workspace_fakes.py
+--- a/tests/workspace_fakes.py
++++ b/tests/workspace_fakes.py
+@@ -82,12 +82,14 @@
+         state['missed'] += 1
+         state['current'] = None
+         return 'Nomor dimundurkan.'
+-    def issue(_s, _a, cat):
++    def issue(_s, _a, cat, clinic):
+         state['issued'] += 1
+-        return Ticket(state['issued'], date(2026,11,20), cat, 'Loket 1')
++        return Ticket(state['issued'], date(2026,11,20), cat, 'Loket 1', 'Poli Umum')
+     for fn, impl in [('queue_status', read), ('call_next', call), ('recall_current', recall),
+                      ('begin_registration', begin), ('complete_registration', complete),
+-                     ('mark_missed', miss), ('issue_ticket', issue), ('list_clinics', lambda *_: [(3,'Poli Umum'),(4,'Poli Gigi')])]:
++                     ('mark_missed', miss), ('issue_ticket', issue),
++                     ('registration_destination', lambda *_: (3,'Poli Umum')),
++                     ('list_capacity_destinations', lambda *_: [dict(id=3,name='Poli Umum',free_slots=2,reason='Tersedia')]), ('list_clinics', lambda *_: [(3,'Poli Umum'),(4,'Poli Gigi')])]:
+         monkeypatch.setattr(ui.loket, fn, impl)
+     return state
+ 
+diff --git a/tests/test_loket_auto_flow_006.py b/tests/test_loket_auto_flow_006.py
+--- a/tests/test_loket_auto_flow_006.py
++++ b/tests/test_loket_auto_flow_006.py
+@@ -39,3 +39,20 @@
+ def test_pendaftaran_aktif_tidak_panggil_nomor_lain():
+     page = ui.queue_page(info(current=current('DILAYANI'), waiting_reguler=3))
+     assert choices(page) == ['register','cancel','back']
++
++
++
++def test_capacity_ticket_destination_before_confirm(monkeypatch):
++    state=service(monkeypatch)
++    v=View(['REGULER',3,'yes','back'])
++    v.run('tickets',ACTIVE)
++    assert state['issued']==1
++    assert v.pages[1].title=='Pilih Poli Tujuan'
++
++
++def test_capacity_registration_is_locked(monkeypatch):
++    state=service(monkeypatch)
++    v=View(['next','start','yes','back','back'], [(['123456','Pasien Demo'],None)])
++    v.run('calls',ACTIVE)
++    assert state['completed']==1
++    assert 'clinics' not in v.form_pages[0][3]

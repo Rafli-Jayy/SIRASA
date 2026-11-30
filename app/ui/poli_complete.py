@@ -7,6 +7,7 @@ from .menu_clinical import BACK, LOGOUT, can_work, clock, doctor_label, s, call_
 from .poli_workspace import PoliController as BaseController, upcoming, reason, call_allowed, status_lines, stamp
 from .poli_layout import PoliPage, render, rows_for, pad, line, clean
 from .poli_motion_complete import FRAMES, INTERVAL
+from ..services.checkout_rules import clinical_checkout_block
 
 BACK_DASH = Choice('Kembali ke Dashboard Poli','back')
 QUEUE_FILTERS = ('Semua','Menunggu','Dipanggil','Ditangguhkan','Diserahkan','Memeriksa')
@@ -162,7 +163,8 @@ def shift_page(data,notice='',error=False,event=''):
     d=data['duty']; now=d['now']; state=data['state']; choices=[]; active=can_work(data)
     calls=any(r['status']=='DIPANGGIL' for r in data['patients']); checked=d['attendance_id'] is not None and d['checked_out_at'] is None
     if state=='OPEN' and active and not d['rest_used'] and (d['ends_at']-now).total_seconds()>=900 and not calls:choices.append(Choice('Istirahat 15 menit','rest'))
-    if checked:choices.append(Choice('Check-out final','checkout'))
+    checkout_reason=clinical_checkout_block(d) if checked else ''
+    if checked and checkout_reason is None:choices.append(Choice('Check-out final','checkout'))
     if state in ('EARLY','PREP'):
         until=d['starts_at']-(timedelta(minutes=15) if state=='EARLY' else timedelta()); label='Menuju waktu check-in' if state=='EARLY' else 'Menuju jam pelayanan'; motion='notready'; color='warning'
     elif state=='OPEN' and d['availability']=='ISTIRAHAT' and d.get('rest_until'):
@@ -173,6 +175,7 @@ def shift_page(data,notice='',error=False,event=''):
         until=d['ends_at'];label='Sisa waktu shift' if state=='OPEN' else 'Waktu shift';motion='active' if active else 'closing' if state=='SOFT' else 'offline';color='success' if active else 'warning'
     text=status_lines(data)[0][1]; countdown=seconds_label((until-now).total_seconds()) if state!='BLOCKED' else '—'
     payload=dict(countdown_title=label,countdown=countdown,label=text,motion=motion,color=color,assignment=[line(d['clinic_name']),line(d['shift_name']),line(shift_clock(d)),line(d['work_date'])],attendance=[line('Check-in: '+stamp(d.get('checked_in_at'))),line('Check-out: '+stamp(d.get('checked_out_at'))),line('Status: '+str(d['availability']) if checked else 'Belum check-in' if d['attendance_id'] is None else 'Sudah check-out')],rest='Sedang digunakan' if d['availability']=='ISTIRAHAT' else 'Sudah digunakan' if d['rest_used'] else 'Belum digunakan',pending=d.get('pending') if state=='SOFT' else None,rest_block='Selesaikan konfirmasi panggilan sebelum istirahat.' if calls else '')
+    payload['checkout_block']=checkout_reason
     return make_page('04 / Shift & Penugasan Poli','shift',payload,choices+[BACK_DASH],context=(d['assignment_id'],state,d['availability'],d['checked_out_at']),data=data,notice=notice,error=error,event=event)
 
 

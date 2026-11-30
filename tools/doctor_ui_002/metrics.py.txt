@@ -1,0 +1,18 @@
+def dashboard_metrics(conn,d,patients):
+    """Read-only statistics per validated doctor attendance; no patient notes exposed."""
+    if d['role']!='DOKTER':raise ValueError('Statistik hanya untuk penugasan Dokter.')
+    aid=d['attendance_id']
+    if aid is None:return dict(completed=None,average_seconds=None,progress=None)
+    stats=one(conn,"""SELECT count(*) AS completed,
+      avg(extract(epoch FROM (ended_at-started_at))) AS average_seconds
+      FROM sirasa.examinations WHERE doctor_attendance_id=%s
+      AND ended_at IS NOT NULL AND outcome='SELESAI'""",(aid,))
+    result=dict(completed=stats['completed'],average_seconds=stats['average_seconds'],progress=None)
+    if len(patients)==1:
+        p=patients[0]
+        if p.get('examination_id') is not None and p.get('examiner_id')==aid:
+            result['progress']=one(conn,"""SELECT r.resume_step,r.saved_mask
+              FROM sirasa.examination_records r JOIN sirasa.examinations e ON e.id=r.examination_id
+              WHERE e.id=%s AND e.doctor_attendance_id=%s AND e.ended_at IS NULL
+              AND r.finalized_at IS NULL""",(p['examination_id'],aid))
+    return result

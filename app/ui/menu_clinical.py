@@ -4,6 +4,7 @@ from ..config import ConfigurationError
 from ..db import DatabaseConnectionError,DatabaseDependencyError,PsycopgError
 from ..utils.permissions import AccessDenied
 from ..services import clinical_service as s
+from ..services.checkout_rules import clinical_checkout_block
 from ..services.voice_call_service import call_label
 from ..services.scheduling_rules import WIB
 from .loket_workspace import Choice,Page,Workspace,card_lines
@@ -160,8 +161,12 @@ class Controller:
             def load():
                 data=self.data(ident);d=data['duty'];choices=[]
                 if data['state']=='OPEN' and can_work(data) and not d['rest_used'] and (d['ends_at']-d['now']).total_seconds()>=900 and (d['role']=='POLI' or not data['patients']):choices.append(Choice('Istirahat 15 menit','rest'))
-                if d['attendance_id'] is not None and d['checked_out_at'] is None and (d['role']=='POLI' or data['state']=='ENDED'):choices.append(Choice('Check-out final','checkout'))
-                return Page('Shift & Penugasan',summary(data),choices+[BACK],(ident,data['state'],d['availability']),data,self.notice)
+                lines=summary(data)
+                if d['attendance_id'] is not None and d['checked_out_at'] is None:
+                    reason=clinical_checkout_block(d)
+                    if reason:lines.append(line(reason,'warning'))
+                    else:choices.append(Choice('Check-out final','checkout'))
+                return Page('Shift & Penugasan',lines,choices+[BACK],(ident,data['state'],d['availability']),data,self.notice)
             action,data=await self.live('Shift & Penugasan',load)
             if action in (None,'back'):return
             if await self.confirm('Konfirmasi '+('Istirahat' if action=='rest' else 'Check-out'),summary(data)):

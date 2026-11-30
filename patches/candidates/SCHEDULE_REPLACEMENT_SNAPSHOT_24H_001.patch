@@ -1,0 +1,117 @@
+diff --git a/app/services/scheduling_inputs_service.py b/app/services/scheduling_inputs_service.py
+index 68c26cc..c4e2a08 100644
+--- a/app/services/scheduling_inputs_service.py
++++ b/app/services/scheduling_inputs_service.py
+@@ -94,7 +94,8 @@ def _role_available(staff, periods, role, window):
+ 
+ def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iterable[dict],
+                       shifts: Iterable[dict], locations: Iterable[dict],
+-                      staff: Iterable[dict], periods: Iterable[dict]) -> WeekInputs:
++                      staff: Iterable[dict], periods: Iterable[dict],
++                      window_overrides: dict[tuple[date, int], ShiftWindow] | None = None) -> WeekInputs:
+     """Expand pola Senin–Minggu; override menang hanya pada slot identik.
+ 
+     Tidak mengubah data lama. Slot dengan master tidak valid tetap tampak
+@@ -104,6 +105,13 @@ def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iter
+     """
+     begin, end = week_bounds(week_day)
+     weekly, overrides, staff, periods = tuple(weekly), tuple(overrides), tuple(staff), tuple(periods)
++    # Only callers validating existing assignments supply authoritative snapshots.
++    # Generation/publication keep their original master-based input behavior.
++    window_overrides = dict(window_overrides or {})
++    for (day, shift_id), window in window_overrides.items():
++        if (not isinstance(window, ShiftWindow) or window.work_date != day
++                or type(shift_id) is not int or shift_id <= 0 or not begin <= day <= end):
++            raise SchedulingInputError('Identitas snapshot jam tidak valid.')
+     shift_map = _unique_map(shifts, lambda r: r['id'])
+     location_map = _unique_map(locations, lambda r: (r['duty_type'], r['id']))
+     _unique_map(staff, lambda r: r['id'])
+@@ -142,7 +150,9 @@ def build_week_inputs(week_day: date, *, weekly: Iterable[dict], overrides: Iter
+             if not shift['is_active']:
+                 blockers.append('Master shift tidak aktif.')
+             try:
+-                window = ShiftWindow(day, shift['start_time'], shift['end_time'])
++                window = window_overrides.get((day, shift_id))
++                if window is None:
++                    window = ShiftWindow(day, shift['start_time'], shift['end_time'])
+                 validate_normal_shift(window)
+             except SchedulingRuleError as exc:
+                 blockers.append(str(exc))
+@@ -170,7 +180,8 @@ def _read_week_on_connection(conn, session, week_day: date) -> WeekInputs:
+     return _load_week_snapshot(conn, session, week_day)
+ 
+ 
+-def _load_week_snapshot(conn, session, week_day: date) -> WeekInputs:
++def _load_week_snapshot(conn, session, week_day: date, *,
++                        window_overrides=None) -> WeekInputs:
+     """Pembacaan bersama; pemanggil wajib menjamin snapshot/lock transaksi."""
+     require_role(session, 'ADMIN')
+     begin, end = week_bounds(week_day)
+@@ -180,7 +191,8 @@ def _load_week_snapshot(conn, session, week_day: date) -> WeekInputs:
+         weekly=repo.weekly_demands(conn, begin, end), overrides=repo.day_overrides(conn, begin, end),
+         shifts=repo.shifts(conn), locations=repo.locations(conn), staff=repo.active_staff(conn),
+         periods=repo.unavailability(conn, datetime.combine(begin, time.min),
+-                                    datetime.combine(end + timedelta(days=2), time.min)))
++                                    datetime.combine(end + timedelta(days=2), time.min)),
++        window_overrides=window_overrides)
+ 
+ 
+ def read_week(session, week_day: date) -> WeekInputs:
+diff --git a/app/services/staff_replacement_service.py b/app/services/staff_replacement_service.py
+index ddc4b6b..2e3a980 100644
+--- a/app/services/staff_replacement_service.py
++++ b/app/services/staff_replacement_service.py
+@@ -9,7 +9,7 @@ from ..utils.permissions import require_role
+ from . import staff_availability_service as leave
+ from .scheduling_inputs_service import _load_week_snapshot, DemandSlot
+ from .scheduling_generator_service import _duty_from_row, _key, read_neighbor_context
+-from .scheduling_rules import validate_normal_change, validate_normal_shift, validate_shift_gap, WIB
++from .scheduling_rules import validate_normal_change, validate_normal_shift, validate_shift_gap, WIB, week_bounds
+ 
+ 
+ @dataclass(frozen=True)
+@@ -59,6 +59,25 @@ def _validate_neighbor_windows(duty, duties, snapshots):
+         validate_shift_gap(duty.window, other)
+ 
+ 
++def _replacement_windows(duty, old, snapshots):
++    """Read only open snapshots for the target day; never invent an edited window."""
++    windows = {}
++    for shift_id, window in snapshots:
++        if window.work_date != duty.window.work_date:
++            continue
++        key = (window.work_date, shift_id)
++        if key in windows:
++            raise leave.AvailabilityError('Snapshot shift harian ganda.')
++        windows[key] = window
++    target = windows.get((duty.window.work_date, duty.shift_id))
++    if old.get('daily_status') == 'TERBUKA':
++        if target != duty.window:
++            raise leave.AvailabilityError('Snapshot jam penugasan berubah atau tidak tersedia.')
++    elif old.get('daily_status') is not None or target is not None:
++        raise leave.AvailabilityError('Status snapshot penugasan tidak konsisten.')
++    return windows
++
++
+ def _validate_emergency_window(now, window):
+     validate_normal_shift(window)
+     local = now.astimezone(WIB)
+@@ -84,13 +103,16 @@ def _plan_assignment(conn, session, p, assignment_id, *, emergency=False):
+         _validate_emergency_window(now, d.window)
+     else:
+         validate_normal_change(now,old=d.window,new=d.window)
+-    week = _load_week_snapshot(conn,session,d.window.work_date)
++    begin, end = week_bounds(d.window.work_date)
++    duties, snapshots = read_neighbor_context(conn, begin, end)
++    window_overrides = _replacement_windows(d, old, snapshots)
++    week = _load_week_snapshot(conn, session, d.window.work_date,
++                               window_overrides=window_overrides)
+     slot = next((s for s in week.slots if _key(s)==d.key),None)
+     if slot is None or slot.needed<=0 or slot.window!=d.window:
+         raise leave.AvailabilityError('Penugasan tidak cocok dengan kebutuhan efektif aktif.')
+     if slot.blockers:
+         raise leave.AvailabilityError('Kebutuhan belum valid: '+' '.join(slot.blockers))
+-    duties, snapshots = read_neighbor_context(conn, week.begin, week.end)
+     _validate_neighbor_windows(d, duties, snapshots)
+     same_day = [e for e in duties if e.window.work_date==d.window.work_date]
+     if emergency and sum(e.user_id == staff_id for e in same_day) != 1:

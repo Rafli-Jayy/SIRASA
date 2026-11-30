@@ -65,7 +65,8 @@ def duty_lines(d):
     return card_lines('INFORMASI PENUGASAN', [line(f'Lokasi: {d.counter_name}'),
             line(f'Shift: {d.shift_name}'),
             line(f'Jam kerja: {time_label(d.start_time)}–{time_label(d.end_time)} WIB'),
-            line(f'Status: {duty_status(d)}', 'success' if d.can_work else 'warning')])
+            line(f'Status: {duty_status(d)}', 'success' if d.can_work else 'warning'),
+            *([line(d.checkout_reason, 'warning')] if d.attendance_id is not None and not d.checked_out and d.checkout_reason else [])])
 
 
 def stage_lines(stage):
@@ -534,7 +535,8 @@ class LoketController:
     async def remind_old_open(self):
         # Satu kali saat login; tidak otomatis melakukan check-out saat refresh.
         rows = await self.read(checkout.pending)
-        old = [r for r in rows if r['old_pending']]
+        old = [r for r in rows if r['old_pending'] and checkout.checkout_block(
+            r.get('checkout_ended'), r.get('checkout_pending')) is None]
         if not old:
             return
         choices = [Choice(f"{r['work_date']} · {r['location']} · {r['shift_name']}", r['assignment_id']) for r in old]
@@ -552,7 +554,7 @@ class LoketController:
                 choices.append(Choice('Ya, Check-in / Mulai bertugas', 'checkin'))
             elif latest and latest.can_work:
                 choices.append(Choice('Masuk Dashboard', 'recheck'))
-            if latest and latest.attendance_id is not None and not latest.checked_out:
+            if latest and latest.can_checkout:
                 choices.append(Choice('Selesai Bertugas / Check-out', 'checkout'))
             if multiple or latest is None:
                 choices.append(Choice('Pilih penugasan lain', 'switch'))
@@ -586,7 +588,7 @@ class LoketController:
                 d, totals = loket.duty_details(self.session, self.selected_id)
                 choices = []
                 if d.can_rest:choices.append(Choice('Istirahat 15 menit', 'rest'))
-                if d.attendance_id is not None and not d.checked_out:
+                if d.can_checkout:
                     choices.append(Choice('Selesai Bertugas / Check-out', 'checkout'))
                 if multiple:
                     choices.append(Choice('Ganti lokasi penugasan', 'switch'))

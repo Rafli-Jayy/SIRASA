@@ -15,8 +15,9 @@ def open_duties(conn, user_id, role):
                    sh.name AS shift_name, sh.end_time::text AS end_time, da.counter_id, da.clinic_id,
                    a.id AS attendance_id, a.checked_in_at, a.checked_out_at,
                    (da.work_date < (statement_timestamp() AT TIME ZONE 'Asia/Jakarta')::date
-                    AND (sh.ends_at <= statement_timestamp()
-                         OR sh.daily_status IS NOT DISTINCT FROM 'DITUTUP')) AS old_pending,
+                    AND sh.ends_at <= statement_timestamp()) AS old_pending,
+                   (sh.ends_at <= statement_timestamp()) AS checkout_ended,
+                   sirasa.operational_pending_rev006(a.id) AS checkout_pending,
                    CASE WHEN da.duty_type='LOKET' THEN c.name ELSE cl.name END AS location
             FROM sirasa.duty_assignments da
             JOIN sirasa.attendances a ON a.assignment_id=da.id
@@ -53,6 +54,14 @@ def lock_attendance(conn, assignment_id):
             SELECT id, checked_out_at FROM sirasa.attendances
             WHERE assignment_id=%s FOR UPDATE
         """, (assignment_id,))
+        return cur.fetchone()
+
+
+def checkout_status(conn, attendance_id):
+    """Read effective end and all shift obligations under existing locks."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT ended, pending FROM sirasa.operational_status_rev006(%s)",
+                    (attendance_id,))
         return cur.fetchone()
 
 

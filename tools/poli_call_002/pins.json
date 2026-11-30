@@ -1,0 +1,26 @@
+{
+  "app/repositories/clinical_repo.py": {
+    "old": "eb643d9faae28b1c430f127dcd25c5fda8c07640",
+    "new": "8c12a9583c8cb90d38a0dd49d93b072607616793"
+  },
+  "app/services/clinical_service.py": {
+    "old": "bfa20fc5abba4ff5b60ce677cf7e54fcb5b5164c",
+    "new": "aaf7868fafcf2d4c1fd8aad1d509bc31c9139c60"
+  },
+  "app/ui/poli_workspace.py": {
+    "old": "34d8b4f5a77e63f8ebd8e6217dc3b031c4629466",
+    "new": "32ffd793fa7be243fa8ca331fc58e797eb768307"
+  },
+  "tests/test_poli_dokter_001.py": {
+    "old": "8d5dc718ff1c4ad88bb4829829ab9b5966f96853",
+    "new": "79dfb3c0016b411514fc8c3eff08eae891e9adb3"
+  },
+  "tests/test_poli_ui_001.py": {
+    "old": "8b04dff5bee45747ea326c59bc74700822957f16",
+    "new": "ca9f42531b58c32c71b5f06283ffce5a5509800f"
+  },
+  "tests/test_poli_call_002.py": {
+    "old": null,
+    "new": "b5f0dcca70621608997689482261a9ec0127264a"
+  }
+}

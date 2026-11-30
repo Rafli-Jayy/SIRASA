@@ -2,6 +2,7 @@
 from datetime import timedelta
 from decimal import Decimal
 from .queue_order import after_five, QueueOrderError
+from .checkout_rules import clinical_checkout_block
 from ..config import load_settings
 from ..db import open_connection
 from ..repositories import clinical_repo as repo
@@ -327,9 +328,11 @@ def check_out(session,ident):
             if repo.ongoing_poli(conn,d):
                 raise ClinicalError('Masih ada panggilan Poli aktif.')
         elif repo.patients(conn,d,locked=True):raise ClinicalError('Masih ada pasien aktif pada ruang dokter.')
-        # Never abandon accepted work by checking out early when the only active
-        # staff member remains. General soft closing policy will follow separately.
-        if session.role=='DOKTER' and window_state(d) in ('OPEN','PREP','SOFT'):raise ClinicalError('Check-out Dokter normal dilakukan setelah shift berakhir.')
+        # d was re-read by repo.duty after locks, using the server clock.
+        # BLOCKED is not proof that the effective shift has ended.
+        reason = clinical_checkout_block(d)
+        if reason:
+            raise ClinicalError(reason)
         repo.checkout(conn,d['attendance_id'])
         repo.audit(conn,session.user_id,session.role+'_CHECK_OUT','attendances',d['attendance_id'],'Check-out manual')
         return True

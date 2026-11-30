@@ -32,6 +32,8 @@ SELECT da.id AS assignment_id, da.counter_id,
        (SELECT h.rest_until FROM sirasa.staff_readiness_history h WHERE h.attendance_id=a.id AND h.event_kind='REST' ORDER BY h.event_no DESC LIMIT 1) AS rest_until,
        (SELECT seconds_left FROM sirasa.operational_status_rev006(a.id)) AS checkout_seconds,
        a.availability AS raw_availability,
+       (sh.ends_at <= statement_timestamp()) AS checkout_ended,
+       CASE WHEN a.id IS NOT NULL THEN sirasa.operational_pending_rev006(a.id) END AS checkout_pending,
        a.id AS attendance_id, a.checked_out_at, sirasa.clinical_availability_rev006(a.id,a.availability,da.duty_type,statement_timestamp()) AS availability,
        a.checked_in_at, da.work_date, clock_timestamp() AS observed_at
  FROM sirasa.duty_assignments da

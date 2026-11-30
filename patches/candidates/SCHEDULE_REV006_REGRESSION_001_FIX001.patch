@@ -1,0 +1,637 @@
+diff --git a/app/services/admin_service.py b/app/services/admin_service.py
+--- a/app/services/admin_service.py
++++ b/app/services/admin_service.py
+@@ -15,6 +15,7 @@
+ from ..session import UserSession
+ from ..db import open_connection
+ from ..repositories import admin_repo
++from .scheduling_rules import ShiftWindow, parse_shift_clock, validate_normal_shift
+ 
+ USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,50}$")
+ CODE_RE = re.compile(r"^[A-Z0-9_-]{1,20}$")
+@@ -214,9 +215,12 @@
+ 
+ 
+ def create_shift(session: UserSession, name: str, starts: str, ends: str) -> int:
+-    start, end = _time(starts, "Jam mulai"), _time(ends, "Jam selesai")
+-    if start >= end:
+-        raise AdminValidationError("Jam selesai harus lebih besar dari jam mulai.")
++    try:
++        start = parse_shift_clock(str(starts))
++        end = parse_shift_clock(str(ends), end=True)
++        validate_normal_shift(ShiftWindow(date(2000, 1, 1), start, end))
++    except ValueError as exc:
++        raise AdminValidationError(str(exc)) from exc
+     return _create_master(session, "shift", "shifts",
+                           (_text(name, "Nama shift", 40), start, end))
+ 
+diff --git a/app/repositories/admin_repo.py b/app/repositories/admin_repo.py
+--- a/app/repositories/admin_repo.py
++++ b/app/repositories/admin_repo.py
+@@ -6,6 +6,7 @@
+ 
+ from typing import Any
+ from ..realtime import publish_change
++from ..services.scheduling_rules import shift_clock_sql
+ from .scheduling_inputs_repo import _decode_shift_ends
+ 
+ 
+@@ -65,7 +66,7 @@
+     "counter": """INSERT INTO sirasa.counters (code, name)
+                  VALUES (%s, %s) RETURNING id""",
+     "shift": """INSERT INTO sirasa.shifts (name, start_time, end_time)
+-               VALUES (%s, %s, %s) RETURNING id""",
++               VALUES (%s, %s::time, %s::time) RETURNING id""",
+ }
+ 
+ 
+@@ -144,6 +145,9 @@
+ 
+ def create_master(connection, kind: str, values: tuple[Any, ...]) -> int:
+     """Tambah Poli/Ruang/Loket/Shift berdasarkan query yang ditetapkan."""
++    if kind == "shift":
++        name, start, end = values
++        values = (name, shift_clock_sql(start), shift_clock_sql(end, end=True))
+     return _one_id(connection, _INSERT_MASTER[kind], values)
+ 
+ 
+diff --git a/app/ui/admin_preview.py b/app/ui/admin_preview.py
+--- a/app/ui/admin_preview.py
++++ b/app/ui/admin_preview.py
+@@ -1,6 +1,7 @@
+ """Preview UI Admin tanpa koneksi database. Semua perubahan hanya dalam memori."""
+ from datetime import date, datetime, time, timezone, timedelta
+ from ..services.admin_monitor_service import summarize_attendance
++from ..services.scheduling_rules import parse_shift_clock
+ from ..services.loket_service import project_waiting
+ from ..session import UserSession
+ from ..utils.sherpa_assets import SAMPLE_RATE
+@@ -168,7 +169,7 @@
+             user=self.get('users',r['user_id']);shift=self.get('shifts',r['shift_id']);duty=r['duty_type']
+             location=self.get({'LOKET':'counters','POLI':'clinics','DOKTER':'rooms'}[duty],r['location_id'])
+             clinic=location if duty=='POLI' else next((c for c in self.rows['clinics'] if c['name']==location.get('clinic')),None) if duty=='DOKTER' else None
+-            row=dict(r,staff=user['full_name'],role=user['role'],account_active=user['is_active'],shift_active=shift['is_active'],location_active=location['is_active'] and (clinic is None or clinic['is_active']),location=location['name'],start_time=time.fromisoformat(str(shift['start_time'])),end_time=time.fromisoformat(str(shift['end_time'])),counter_id=location['id'] if duty=='LOKET' else None,clinic_id=location['id'] if duty=='POLI' else None,room_id=location['id'] if duty=='DOKTER' else None,station_id=None,target_clinic=clinic['id'] if clinic else None,clinic_name=clinic['name'] if clinic else None)
++            row=dict(r,staff=user['full_name'],role=user['role'],account_active=user['is_active'],shift_active=shift['is_active'],location_active=location['is_active'] and (clinic is None or clinic['is_active']),location=location['name'],start_time=parse_shift_clock(str(shift['start_time'])),end_time=parse_shift_clock(str(shift['end_time']), end=True),counter_id=location['id'] if duty=='LOKET' else None,clinic_id=location['id'] if duty=='POLI' else None,room_id=location['id'] if duty=='DOKTER' else None,station_id=None,target_clinic=clinic['id'] if clinic else None,clinic_name=clinic['name'] if clinic else None)
+             if kind=='weekly':row.update(valid_from=_date(r['valid_from'],'Mulai'),valid_until=_date(r['valid_until'],'Akhir') if r['valid_until'] else None)
+             else:row.update(work_date=_date(r['work_date'],'Tanggal'),weekly_schedule_id=r.get('weekly_schedule_id'))
+             result.append(row)
+diff --git a/app/services/schema_contract.py b/app/services/schema_contract.py
+--- a/app/services/schema_contract.py
++++ b/app/services/schema_contract.py
+@@ -7,6 +7,10 @@
+     "queue_controls", "queue_entries", "counter_services", "visits",
+     "call_events", "display_terminals", "tts_events", "examinations",
+     "exam_transfers", "activity_logs", "voice_settings", "voice_test_requests",
++    # Actual scheduling dependencies audited on REV-006 (not Holiday).
++    "daily_shifts", "scheduling_periods", "doctor_clinic_eligibility",
++    "operational_day_overrides", "operational_weekly_demands",
++    "routine_service_policies", "routine_service_policy_shifts", "staff_unavailability",
+ })
+ 
+ EXPECTED_VIEWS = frozenset({
+@@ -30,6 +34,8 @@
+     "keep_activity_logs_immutable",
+     "issue_ticket",  # fungsi historis Kios, dipertahankan untuk tiket lama
+     "issue_counter_ticket",  # tiket baru dari Loket
++    "effective_shift_window_004b3", "schedule_week_gap_rev006",
++    "guard_daily_shift_01g2a", "require_loket_ticket_024h",
+ })
+ 
+ EXPECTED_TRIGGERS = frozenset({
+@@ -44,4 +50,5 @@
+     "auto_enter_clinic_queue",
+     "auto_tts_job",
+     "no_edit_activity_log",
++    "require_loket_ticket_024h",
+ })
+diff --git a/tests/test_scheduling_rules_01a.py b/tests/test_scheduling_rules_01a.py
+--- a/tests/test_scheduling_rules_01a.py
++++ b/tests/test_scheduling_rules_01a.py
+@@ -16,15 +16,15 @@
+ 
+ 
+ @pytest.mark.parametrize("start,end", [(0, 23), (6, 12), (17, 22)])
+-def test_legacy_outside_normal_range_rejected(start, end):
+-    with pytest.raises(rules.SchedulingRuleError):
+-        rules.validate_normal_shift(shift(start, end))
++def test_rev006_outside_old_normal_range_accepted(start, end):
++    rules.validate_normal_shift(shift(start, end))
+ 
+ 
+ def test_normal_boundary():
+     rules.validate_normal_shift(shift(7, 21, end_min=30))
++    rules.validate_normal_shift(rules.ShiftWindow(DAY, time(18), rules.END_OF_DAY))
+     with pytest.raises(rules.SchedulingRuleError):
+-        rules.validate_normal_shift(shift(7, 21, end_min=31))
++        rules.validate_normal_shift(rules.ShiftWindow(DAY, time(0), rules.END_OF_DAY))
+ 
+ 
+ @pytest.mark.parametrize("start,end", [(12, 12), (22, 7)])
+@@ -110,7 +110,7 @@
+ 
+ def test_partial_generation_rejects_invalid_master_not_silent_shift():
+     with pytest.raises(rules.SchedulingRuleError):
+-        rules.eligible_generation_windows(at(9), DAY, [shift(0, 23, day=DAY + timedelta(days=1))])
++        rules.eligible_generation_windows(at(9), DAY, [rules.ShiftWindow(DAY + timedelta(days=1), time(0), rules.END_OF_DAY)])
+ 
+ 
+ def test_h3_reminder_only_when_next_not_ready():
+diff --git a/tests/test_operational_shift_window_004b2.py b/tests/test_operational_shift_window_004b2.py
+--- a/tests/test_operational_shift_window_004b2.py
++++ b/tests/test_operational_shift_window_004b2.py
+@@ -7,7 +7,7 @@
+     validate_operational_staff, operational_change_deadline,
+     validate_operational_change, validate_weekly_operational_gaps,
+ )
+-from app.services.scheduling_rules import WIB, SchedulingRuleError
++from app.services.scheduling_rules import WIB, SchedulingRuleError, END_OF_DAY
+ 
+ DAY = date(2026, 11, 29)
+ NEXT = DAY + timedelta(days=1)
+@@ -16,18 +16,19 @@
+ @pytest.mark.parametrize('start,end,hours,night', [
+     (time(0), time(5), 5, False), (time(1), time(5), 4, False),
+     (time(5,30), time(11), 5.5, False), (time(17), time(23,30), 6.5, False),
+-    (time(22), time(6), 8, True), (time(22), time(0), 2, True),
++    (time(22), END_OF_DAY, 2, False), (time(23), END_OF_DAY, 1, False),
+     (time(0), time(23,59), 23 + 59/60, False),
+ ])
+ def test_duration(start, end, hours, night):
+     w = Window(DAY, start, end)
+     assert w.duration.total_seconds()/3600 == pytest.approx(hours)
+     assert w.overnight is night
+-    assert w.ends_at.date() == (NEXT if night else DAY)
++    assert w.ends_at.date() == (NEXT if end == END_OF_DAY else DAY)
+ 
+ 
+ @pytest.mark.parametrize('day,start,end', [
+     (DAY, time(0), time(0)), (DAY, time(7), time(7)),
++    (DAY, time(22), time(6)), (DAY, time(22), time(0)),
+     (DAY, time(7,tzinfo=WIB), time(8)), (DAY, '22:00', time(6)),
+     (datetime(2026,11,29), time(22), time(6)),
+     (date.max, time(22), time(6)),
+@@ -38,24 +39,25 @@
+ 
+ 
+ @pytest.mark.parametrize('day,hour,minute,inside', [
+-    (DAY,21,59,False), (DAY,22,0,True), (NEXT,0,0,True),
+-    (NEXT,5,59,True), (NEXT,6,0,False),
++    (DAY,21,59,False), (DAY,22,0,True), (DAY,23,59,True),
++    (NEXT,0,0,False), (NEXT,0,1,False),
+ ])
+-def test_overnight_membership(day,hour,minute,inside):
+-    assert Window(DAY,time(22),time(6)).contains(datetime.combine(day,time(hour,minute),WIB)) is inside
++def test_midnight_exclusive_membership(day,hour,minute,inside):
++    assert Window(DAY,time(22),END_OF_DAY).contains(datetime.combine(day,time(hour,minute),WIB)) is inside
+ 
+ 
+ def test_utc_and_year_boundary():
+-    w=Window(date(2026,12,31),time(23),time(6))
++    w=Window(date(2026,12,31),time(23),END_OF_DAY)
+     assert w.ends_at.date()==date(2027,1,1)
+-    assert w.contains(datetime(2026,12,31,20,tzinfo=timezone.utc))
++    assert w.contains(datetime(2026,12,31,16,30,tzinfo=timezone.utc))
++    assert not w.contains(datetime(2026,12,31,17,tzinfo=timezone.utc))
+     with pytest.raises(SchedulingRuleError):
+         w.contains(datetime(2027,1,1,3))
+ 
+ 
+-@pytest.mark.parametrize('start,allowed', [(time(5),False),(time(6),False),(time(6,29),False),(time(6,30),True)])
++@pytest.mark.parametrize('start,allowed', [(time(0),False),(time(0,1),False),(time(0,29),False),(time(0,30),True)])
+ def test_cross_day_gap(start,allowed):
+-    a,b=Window(DAY,time(22),time(6)),Window(NEXT,start,time(12))
++    a,b=Window(DAY,time(22),END_OF_DAY),Window(NEXT,start,time(12))
+     if allowed:
+         validate_operational_gap(a,b); validate_operational_gap(b,a)
+     else:
+@@ -64,14 +66,14 @@
+ 
+ def test_staff_overlap_even_with_approval():
+     with pytest.raises(SchedulingRuleError):
+-        validate_operational_staff(Window(NEXT,time(5),time(12)), [Window(DAY,time(22),time(6))],extra_shift_approved=True)
++        validate_operational_staff(Window(NEXT,time(0,29),time(12)), [Window(DAY,time(22),END_OF_DAY)],extra_shift_approved=True)
+ 
+ 
+ def test_staff_same_start_date_needs_approval():
+-    a,b=Window(DAY,time(5),time(10)),Window(DAY,time(22),time(6))
++    a,b=Window(DAY,time(5),time(10)),Window(DAY,time(22),END_OF_DAY)
+     with pytest.raises(SchedulingRuleError): validate_operational_staff(b,[a])
+     validate_operational_staff(b,[a],extra_shift_approved=True)
+-    validate_operational_staff(Window(NEXT,time(6,30),time(12)),[b])
++    validate_operational_staff(Window(NEXT,time(0,30),time(12)),[b])
+ 
+ 
+ def test_cutoff_previous_day_and_exact_boundary():
+@@ -83,21 +85,21 @@
+ 
+ 
+ def test_cutoff_earlier_start_on_edit():
+-    old=Window(DAY,time(22),time(6)); new=Window(DAY,time(21),time(5))
++    old=Window(DAY,time(22),END_OF_DAY); new=Window(DAY,time(21),END_OF_DAY)
+     assert operational_change_deadline(old=old,new=new)==datetime.combine(DAY,time(18),WIB)
+     with pytest.raises(SchedulingRuleError): operational_change_deadline()
+ 
+ 
+-@pytest.mark.parametrize('start,allowed',[(time(5),False),(time(6),False),(time(6,30),True)])
++@pytest.mark.parametrize('start,allowed',[(time(0),False),(time(0,29),False),(time(0,30),True)])
+ def test_sunday_to_monday_pattern(start,allowed):
+-    rows=[(7,time(22),time(6)),(1,start,time(12))]
++    rows=[(7,time(22),END_OF_DAY),(1,start,time(12))]
+     if allowed: validate_weekly_operational_gaps(rows)
+     else:
+         with pytest.raises(SchedulingRuleError): validate_weekly_operational_gaps(rows)
+ 
+ 
+ def test_week_pattern_duplicate_and_bad_day():
+-    with pytest.raises(SchedulingRuleError): validate_weekly_operational_gaps([(0,time(22),time(6))])
+-    with pytest.raises(SchedulingRuleError): validate_weekly_operational_gaps([(1,time(22),time(6))]*2)
+-    validate_weekly_operational_gaps([(1,time(22),time(6))])
++    with pytest.raises(SchedulingRuleError): validate_weekly_operational_gaps([(0,time(22),END_OF_DAY)])
++    with pytest.raises(SchedulingRuleError): validate_weekly_operational_gaps([(1,time(22),END_OF_DAY)]*2)
++    validate_weekly_operational_gaps([(1,time(22),END_OF_DAY)])
+     validate_weekly_operational_gaps([])
+diff --git a/tests/test_shift_change_004b1.py b/tests/test_shift_change_004b1.py
+--- a/tests/test_shift_change_004b1.py
++++ b/tests/test_shift_change_004b1.py
+@@ -38,9 +38,15 @@
+ def test_earlier_new_deadline():
+     assert not svc.evaluate(**data(start=time(16),now=datetime.combine(DAY,time(13,1),WIB))).valid
+ 
+-@pytest.mark.parametrize('start,end',[(time(6),time(21)),(time(18),time(22)),(time(17,30),time(21))])
+-def test_invalid_or_noop(start,end):
+-    assert not svc.evaluate(**data(start=start,end=end)).valid
++@pytest.mark.parametrize('start,end',[(time(6),time(21)),(time(18),time(22)),(time(18),'24:00')])
++def test_rev006_wider_hours_valid(start,end):
++    assert svc.evaluate(**data(start=start,end=end,now=datetime.combine(DAY,time(2),WIB))).valid
++
++
++def test_noop_and_overnight():
++    assert not svc.evaluate(**data(start=time(17,30),end=time(21))).valid
++    with pytest.raises(ValueError):
++        svc.evaluate(**data(start=time(23),end=time(1)))
+ 
+ @pytest.mark.parametrize('end,valid',[(time(17,30),True),(time(17,31),False),(time(18,1),False)])
+ def test_gap(end,valid):
+@@ -85,7 +91,7 @@
+     monkeypatch.setattr(svc.management,'_authorized',lambda c,s:calls.append('authorized'))
+     monkeypatch.setattr(svc.generator,'database_now',lambda c:data()['now'])
+     monkeypatch.setattr(svc.calendar_repo,'read',lambda *a:([],[]))
+-    monkeypatch.setattr(svc.calendar,'build_calendar',lambda *a:SimpleNamespace(on=lambda d:[shift()]))
++    monkeypatch.setattr(svc.calendar,'build_calendar',lambda *a:SimpleNamespace(shifts=(shift(),)))
+     monkeypatch.setattr(svc.repo,'duties',lambda *a:[duty()])
+     monkeypatch.setattr(svc.repo,'sessions',lambda *a:[])
+     monkeypatch.setattr(svc.inputs,'unavailability',lambda *a:[])
+diff --git a/tests/test_shift_time_edit_001.py b/tests/test_shift_time_edit_001.py
+--- a/tests/test_shift_time_edit_001.py
++++ b/tests/test_shift_time_edit_001.py
+@@ -92,9 +92,9 @@
+         def fetchone(self):return (8,)
+     cur=Cursor();conn=SimpleNamespace(cursor=lambda:cur)
+     i=plan().impact;svc.repo.update_time(conn,i)
+-    assert 'UPDATE sirasa.daily_shifts SET start_time=%s,end_time=%s' in cur.sql
++    assert 'UPDATE sirasa.daily_shifts SET start_time=%s::time,end_time=%s::time' in cur.sql
+     assert 'shift_index IS NOT DISTINCT FROM %s' in cur.sql
+-    assert cur.args==(i.new.start_time,i.new.end_time,i.daily_id,i.day,i.shift_id,i.old.start_time,i.old.end_time,i.index)
++    assert cur.args==(i.new.start_time.isoformat(),i.new.end_time.isoformat(),i.daily_id,i.day,i.shift_id,i.old.start_time.isoformat(),i.old.end_time.isoformat(),i.index)
+     cur.fetchone=lambda:None
+     with pytest.raises(ValueError):svc.repo.update_time(conn,i)
+ 
+diff --git a/tests/test_daily_shift_identity_01g2b.py b/tests/test_daily_shift_identity_01g2b.py
+--- a/tests/test_daily_shift_identity_01g2b.py
++++ b/tests/test_daily_shift_identity_01g2b.py
+@@ -6,7 +6,7 @@
+     DailyShift, DailyShiftIdentityError, IndexAllocation,
+     plan_initial_indices, plan_appended_indices, rank_open_shifts,
+ )
+-from app.services.scheduling_rules import ShiftWindow, SchedulingRuleError
++from app.services.scheduling_rules import ShiftWindow, SchedulingRuleError, parse_shift_clock
+ 
+ DAY = date(2026, 12, 7)
+ NEXT = date(2026, 12, 8)
+@@ -14,7 +14,7 @@
+ 
+ def row(i=1, start='09:30', end='14:30', *, day=DAY, index=None, status='TERBUKA', period=1, master=None):
+     return DailyShift(i, period, i if master is None else master,
+-                      ShiftWindow(day, time.fromisoformat(start), time.fromisoformat(end)), index, status)
++                      ShiftWindow(day, parse_shift_clock(start), parse_shift_clock(end, end=True)), index, status)
+ 
+ 
+ def test_initial_sort_and_reset_per_date():
+@@ -119,4 +119,7 @@
+ 
+ 
+ def test_invalid_master_window():
+-    with pytest.raises(SchedulingRuleError): row(start='06:00')
++    assert row(start='06:00').window.start_time == time(6)
++    assert row(start='18:00',end='24:00').window.end_time == '24:00'
++    with pytest.raises(SchedulingRuleError): row(start='23:00',end='01:00')
++    with pytest.raises(SchedulingRuleError): row(start='00:00',end='24:00')
+diff --git a/tests/test_routine_allocation_003.py b/tests/test_routine_allocation_003.py
+--- a/tests/test_routine_allocation_003.py
++++ b/tests/test_routine_allocation_003.py
+@@ -137,6 +137,7 @@
+     monkeypatch.setattr(a.repo,'protected_dates',lambda *x:{DAY+timedelta(days=1):('Penugasan lama',)})
+     monkeypatch.setattr(a.gen,'doctor_room_eligibility',lambda c:data['eligibility'])
+     monkeypatch.setattr(a.gen,'existing_assignments',lambda *x:[])
++    monkeypatch.setattr(a.gen,'stored_windows',lambda c,b,e:[])
+     monkeypatch.setattr(a.repo,'staff_names',lambda c:{3:'Petugas uji'})
+     p,names=a.preview(ADMIN,'next');assert calls==['read_only','auth'] and len(p)==7 and names=={3:'Petugas uji'}
+     assert p[0].state=='ADA USULAN' and p[1].state=='DIPERTAHANKAN'
+diff --git a/tests/test_routine_publish_004.py b/tests/test_routine_publish_004.py
+--- a/tests/test_routine_publish_004.py
++++ b/tests/test_routine_publish_004.py
+@@ -36,6 +36,8 @@
+     monkeypatch.setattr(f.allocation_repo,'protected_dates',lambda *x:dict(state['protected']))
+     monkeypatch.setattr(f.gen,'doctor_room_eligibility',lambda c:data['eligibility'])
+     monkeypatch.setattr(f.gen,'existing_assignments',lambda *x:[])
++    state['stored']=[]
++    monkeypatch.setattr(f.gen,'stored_windows',lambda c,b,e:[dict(r) for r in state['stored'] if b<=r['work_date']<=e])
+     monkeypatch.setattr(f.allocation_repo,'staff_names',lambda c:{r['id']:str(r['id']) for r in data['staff']})
+     monkeypatch.setattr(f.repo,'periods',lambda *x:state['metadata'])
+     def insert_period(c,b,e,actor):calls.append(('period',b,e,actor));return 100+len(calls)
+@@ -241,3 +243,12 @@
+         async def menu(self,p):pages.append(p);return 'back'
+     asyncio.run(ui004.ScheduleFlowController(SimpleNamespace(view=View())).show(preview(DAY)))
+     assert not any(k=='save' for k,_ in pages[0].choices)
++
++
++
++def test_rev006_open_snapshot_without_staff_protects_date(db):
++    _,state,calls=db
++    state['stored']=[dict(work_date=DAY,shift_id=1,start_time=time(7),end_time=time(12))]
++    plan=preview(DAY)
++    assert not f.saveable(plan)
++    assert not any(c[0] in ('period','daily','assignment') for c in calls)
+diff --git a/tests/test_shift_append_004a.py b/tests/test_shift_append_004a.py
+--- a/tests/test_shift_append_004a.py
++++ b/tests/test_shift_append_004a.py
+@@ -28,6 +28,13 @@
+     monkeypatch.setattr(a.calendar_repo,'read',lambda *x:(state['daily'],state['assignments']))
+     monkeypatch.setattr(a.repo,'dependencies',lambda *x:state['dependencies'])
+     monkeypatch.setattr(a.gen,'existing_assignments',lambda *x:state['existing'])
++    state['neighbor_windows']=[]
++    def stored(c,b,e):
++        return [dict(r) for r in [*state['daily'],*state['neighbor_windows']]
++                if r['status']=='TERBUKA' and b<=r['work_date']<=e]
++    monkeypatch.setattr(a.gen,'stored_windows',stored)
++    # This fixture represents the still-unmigrated DB: mismatched snapshots fail closed.
++    monkeypatch.setattr(a.compat.edit_repo,'database_ready',lambda c:False)
+     def insert(c,p,d,s,index,actor):calls.append(('append',p,d,s.shift_id,index,actor));return 444
+     monkeypatch.setattr(a.repo,'insert_daily',insert)
+     return data,state,calls
+@@ -190,3 +197,14 @@
+     monkeypatch.setattr(ui004.ScheduleCalendarController,'append',append)
+     asyncio.run(ui004.ScheduleCalendarController(Parent()).day(DAY))
+     assert pages[-1].cards[0][0]=='JADWAL BERHASIL DISIMPAN'
++
++
++
++def test_rev006_append_neighbor_boundary(scenario):
++    data,state,_=scenario
++    state['neighbor_windows']=[dict(work_date=DAY-timedelta(days=1),shift_id=9,
++        start_time=time(18),end_time='24:00',status='TERBUKA')]
++    data['masters'][0]=master(1,'Dini hari',time(0,29),time(6))
++    assert '30 menit' in candidate(1).reason
++    data['masters'][0]=master(1,'Dini hari',time(0,30),time(6))
++    assert candidate(1).reason==''
+diff --git a/tests/test_staff_replacement_01f2a.py b/tests/test_staff_replacement_01f2a.py
+--- a/tests/test_staff_replacement_01f2a.py
++++ b/tests/test_staff_replacement_01f2a.py
+@@ -17,7 +17,7 @@
+ 
+ @pytest.fixture
+ def db(monkeypatch):
+-    old=dict(id=68,user_id=10,work_date=DAY,shift_id=1,duty_type='DOKTER',counter_id=None,clinic_id=None,room_id=3,station_id=None,status='TERJADWAL',start_time=time(7),end_time=time(12),has_attendance=False,has_session=False)
++    old=dict(id=68,user_id=10,work_date=DAY,shift_id=1,duty_type='DOKTER',counter_id=None,clinic_id=None,room_id=3,station_id=None,status='TERJADWAL',start_time=time(7),end_time=time(12),has_attendance=False,has_session=False,shift_active=True,daily_status='TERBUKA')
+     slot=DemandSlot(DAY,'DOKTER',1,3,1,'MINGGUAN',2,'Pagi','Ruang Gigi',WINDOW,(),(10,11,12))
+     d=dict(old=old,slot=slot,others=[],qualified={3:{10,11,12}},open=set(),affected=[68],overlap=[],now=NOW,staff=[dict(id=i,full_name=f'Dokter {i}',role='DOKTER',is_active=True) for i in (10,11,12)],writes=[],status=('ADMIN',True))
+     @contextmanager
+@@ -34,7 +34,14 @@
+     monkeypatch.setattr(s.availability_repo,'overlaps',lambda *a:[{'id':i} for i in d['overlap']])
+     monkeypatch.setattr(s.repo,'duty',lambda c,i:deepcopy(d['old']))
+     monkeypatch.setattr(s.repo,'open_attendance_staff',lambda c:d['open'])
+-    monkeypatch.setattr(s,'_load_week_snapshot',lambda *a:WeekInputs(DAY,DAY+timedelta(days=6),(d['slot'],),1,0,0))
++    # Independent stored snapshot, not reconstructed from the current master or duty.
++    d['stored']=[dict(work_date=DAY,shift_id=1,start_time=time(7),end_time=time(12))]
++    monkeypatch.setattr(s.gen,'stored_windows',lambda c,b,e:deepcopy([r for r in d['stored'] if b<=r['work_date']<=e]))
++    def load_week(conn,session,day,*,window_overrides):
++        assert day==DAY
++        assert window_overrides=={(DAY,1):WINDOW}
++        return WeekInputs(DAY,DAY+timedelta(days=6),(d['slot'],),1,0,0)
++    monkeypatch.setattr(s,'_load_week_snapshot',load_week)
+     monkeypatch.setattr(s.gen,'existing_assignments',lambda *a:deepcopy([d['old']]+d['others']))
+     monkeypatch.setattr(s.gen,'doctor_room_eligibility',lambda c:d['qualified'])
+     monkeypatch.setattr(s.repo,'lock_changes',lambda c:None)
+@@ -204,3 +211,19 @@
+     c=ui.StaffAvailabilityController(SimpleNamespace(session=ADMIN,view=View(),message=message))
+     asyncio.run(c.replace(p.leave,'Uji izin normal'))
+     assert db['old']['status']=='DIBATALKAN' and messages[0][0]=='PENUTUPAN TERSIMPAN'
++
++
++
++def test_rev006_missing_snapshot_rejected(db):
++    db['stored']=[]
++    with pytest.raises(s.leave.AvailabilityError,match='Snapshot'):
++        preview()
++    assert not db['writes']
++
++
++def test_rev006_closed_snapshot_rejected(db):
++    db['old']['daily_status']='DITUTUP'
++    db['stored']=[]
++    with pytest.raises(s.leave.AvailabilityError,match='ditutup'):
++        preview()
++    assert not db['writes']
+diff --git a/tests/test_staff_emergency_impact_01f3b1.py b/tests/test_staff_emergency_impact_01f3b1.py
+--- a/tests/test_staff_emergency_impact_01f3b1.py
++++ b/tests/test_staff_emergency_impact_01f3b1.py
+@@ -171,8 +171,10 @@
+     def rows(conn,sql,params):
+         assert 'SELECT' in sql and 'UPDATE' not in sql and 'INSERT' not in sql
+         assert 'a.checked_out_at IS NULL' in sql and 'd.work_date <= %s' in sql
++        assert 'sh.end_time::text AS end_time' in sql
+         assert params==(DAY,DAY,START.time());return []
+-    monkeypatch.setattr(repo,'_rows',rows)
++    from app.repositories import scheduling_inputs_repo as inputs_repo
++    monkeypatch.setattr(inputs_repo,'_rows',rows)
+     assert repo.duties(object(),START)==[]
+ 
+ 
+diff --git a/tests/test_loket_service.py b/tests/test_loket_service.py
+--- a/tests/test_loket_service.py
++++ b/tests/test_loket_service.py
+@@ -1,7 +1,7 @@
+ """Unit Loket: alur bisnis dan rollback diuji tanpa PostgreSQL asli."""
+ from __future__ import annotations
+ 
+-from datetime import date, time
++from datetime import date, time, datetime, timedelta, timezone
+ from decimal import Decimal
+ import pytest
+ from app.core.permissions import AccessDenied
+@@ -12,12 +12,15 @@
+ ADMIN = UserSession(1, "admin1", "Admin", "ADMIN")
+ 
+ 
++SERVICE_DAY = date(2026, 11, 21)
++
+ def duty(**changes):
+     data = dict(assignment_id=5, counter_id=3, counter_code="L01", counter_name="Loket 1",
+                 shift_name="Pagi", start_time=time(8), end_time=time(12),
+                 in_shift=True, attendance_id=77, checked_out_at=None,
+                 availability="AKTIF", counter_active=True, shift_active=True,
+-                user_role="LOKET", user_active=True)
++                user_role="LOKET", user_active=True, work_date=SERVICE_DAY,
++                observed_at=datetime.combine(SERVICE_DAY,time(9),timezone(timedelta(hours=7))))
+     data.update(changes)
+     return data
+ 
+@@ -47,11 +50,11 @@
+     monkeypatch.setattr(s.repo, "insert_checkin", lambda *a: 81)
+     monkeypatch.setattr(s.repo, "issue_ticket", lambda c,cat,aid,cid:
+                         {"id": 10, "daily_number": 1, "category": cat,
+-                         "service_date": date(2026, 11, 16)})
++                         "service_date": SERVICE_DAY})
+     monkeypatch.setattr(s.repo, "log_action", lambda *a: logs.append(a))
+     monkeypatch.setattr(s.repo, "queue_control_for_update", lambda *a: (1, 0))
+     monkeypatch.setattr(s.repo, "current_entry", lambda *a, **k: None)
+-    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat: None)
++    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat,service_date: None)
+     monkeypatch.setattr(s.repo, "advance_call", lambda *a: 11)
+     return conn, logs
+ 
+@@ -110,7 +113,7 @@
+ def test_2p_1r_urutan_panggilan(env, monkeypatch):
+     seen = []
+     monkeypatch.setattr(s.repo, "queue_control_for_update", lambda *a: (1, 0))
+-    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat:
++    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat,service_date:
+                         {"queue_id": 15, "ticket_id": 7, "daily_number": 3,
+                          "category": cat, "call_cycles": 0} if cat=="PRIORITAS" else None)
+     monkeypatch.setattr(s.repo, "advance_call", lambda c,row,counter,attendance,q,streak:
+@@ -122,7 +125,7 @@
+ def test_2p_1r_reguler_setelah_dua_prioritas(env, monkeypatch):
+     seen = []
+     monkeypatch.setattr(s.repo, "queue_control_for_update", lambda *a: (1, 2))
+-    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat:
++    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat,service_date:
+                         {"queue_id": 15, "ticket_id": 7, "daily_number": 3,
+                          "category": cat, "call_cycles": 0})
+     monkeypatch.setattr(s.repo, "advance_call", lambda c,row,counter,attendance,q,streak:
+@@ -132,7 +135,7 @@
+ 
+ 
+ def test_jika_prioritas_kosong_reguler_bisa_dipanggil(env, monkeypatch):
+-    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat:
++    monkeypatch.setattr(s.repo, "next_waiting", lambda c,q,cat,service_date:
+                         None if cat=="PRIORITAS" else {"queue_id": 5, "ticket_id": 7,
+                         "daily_number": 4,"category": "REGULER","call_cycles": 0})
+     assert s.call_next(STAFF, 5)["number"] == 4
+@@ -234,7 +237,7 @@
+ 
+ def test_pendaftaran_sukses_pindah_ke_poli(env, monkeypatch):
+     monkeypatch.setattr(s.repo, "current_entry", lambda *a, **k:
+-                        {"queue_id":8,"ticket_id":9,"daily_number":3,"status":"DILAYANI"})
++                        {"queue_id":8,"ticket_id":9,"daily_number":3,"status":"DILAYANI","service_date":SERVICE_DAY})
+     monkeypatch.setattr(s.repo, "service_for_update", lambda *a: (30,"SEDANG_PROSES"))
+     monkeypatch.setattr(s.repo, "current_doctor_shift", lambda *a: (1,"Pagi"))
+     monkeypatch.setattr(s.repo, "upsert_patient", lambda *a: 22)
+@@ -247,7 +250,7 @@
+ 
+ def test_pendaftaran_tanpa_dokter_ditolak(env, monkeypatch):
+     monkeypatch.setattr(s.repo, "current_entry", lambda *a, **k:
+-                        {"queue_id":8,"ticket_id":9,"status":"DILAYANI"})
++                        {"queue_id":8,"ticket_id":9,"status":"DILAYANI","service_date":SERVICE_DAY})
+     monkeypatch.setattr(s.repo, "service_for_update", lambda *a: (30,"SEDANG_PROSES"))
+     monkeypatch.setattr(s.repo, "current_doctor_shift", lambda *a: None)
+     with pytest.raises(s.LoketValidationError,match="Dokter"):
+@@ -268,3 +271,29 @@
+     with pytest.raises(s.LoketValidationError,match='2026-11-20.*Penutupan Harian'):
+         s.call_next(STAFF,5)
+     assert not env[1]
++
++
++
++def test_rev006_missing_duty_date_still_rejected(env,monkeypatch):
++    monkeypatch.setattr(s.repo,'lock_duty',lambda *a:duty(work_date=None))
++    with pytest.raises(s.LoketValidationError,match='Tanggal penugasan'):
++        s.issue_ticket(STAFF,5,'REGULER')
++    assert not env[1]
++
++
++def test_rev006_wrong_ticket_date_rolls_back(env,monkeypatch):
++    monkeypatch.setattr(s.repo,'issue_ticket',lambda *a:dict(id=10,daily_number=1,category='REGULER',service_date=SERVICE_DAY+timedelta(days=1)))
++    with pytest.raises(s.LoketValidationError,match='Tanggal tiket berbeda'):
++        s.issue_ticket(STAFF,5,'REGULER')
++    assert not env[1] and env[0].exit_args[0] is s.LoketValidationError
++
++
++def test_rev006_service_date_forwarded_to_queue(env,monkeypatch):
++    seen=[]
++    def waiting(conn,q,category,service_date):
++        seen.append(service_date)
++        return None
++    monkeypatch.setattr(s.repo,'next_waiting',waiting)
++    with pytest.raises(s.LoketValidationError,match='Belum ada'):
++        s.call_next(STAFF,5)
++    assert seen==[SERVICE_DAY,SERVICE_DAY]
+diff --git a/tests/test_rev006_release_integration_001.py b/tests/test_rev006_release_integration_001.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rev006_release_integration_001.py
+@@ -0,0 +1,55 @@
++"""Full module imports + focused compatibility checks. No real DB."""
++from datetime import date, time, datetime, timedelta
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++import pytest
++from app.services import admin_service as admin, schema_contract as contract
++from app.services.scheduling_rules import WIB, END_OF_DAY, ShiftWindow
++from app.repositories import admin_repo
++from app.services import shift_change_service as change
++from test_shift_change_004b1 import data, shift, DAY
++from app.ui import admin_preview
++
++
++def test_legacy_api_uses_explicit_end_marker(monkeypatch):
++    call=Mock(return_value=42)
++    monkeypatch.setattr(admin,'_create_master',call)
++    session=object()
++    assert admin.create_shift(session,'Malam','18:30','24:00')==42
++    call.assert_called_once_with(session,'shift','shifts',('Malam',time(18,30),END_OF_DAY))
++
++@pytest.mark.parametrize('start,end',[('23:00','01:00'),('23:00','00:00'),('24:00','24:00'),('00:00','24:00')])
++def test_legacy_api_rejects_invalid_before_write(monkeypatch,start,end):
++    call=Mock();monkeypatch.setattr(admin,'_create_master',call)
++    with pytest.raises(admin.AdminValidationError):admin.create_shift(object(),'Malam',start,end)
++    call.assert_not_called()
++
++
++def test_legacy_repo_parameterized(monkeypatch):
++    call=Mock(return_value=42);monkeypatch.setattr(admin_repo,'_one_id',call)
++    assert admin_repo.create_master('mock','shift',('Malam',time(18,30),END_OF_DAY))==42
++    conn,sql,args=call.call_args.args
++    assert conn=='mock' and '%s::time' in sql and args==('Malam','18:30:00','24:00:00')
++
++
++def test_preview_end_marker():
++    svc=admin_preview.PreviewService()
++    svc.rows['shifts'][0]['end_time']='24:00'
++    svc.create_daily_assignment(None,2,DAY,1,'LOKET',1)
++    row=svc._schedule_rows('daily')[0]
++    assert row['end_time']==END_OF_DAY
++    assert ShiftWindow(DAY,row['start_time'],row['end_time']).ends_at==datetime.combine(DAY+timedelta(days=1),time.min,WIB)
++
++
++def test_edit_neighbor_gap():
++    neighbor=NS(day=DAY+timedelta(days=1),daily_id=88,start=time(0,29),end=time(6),status='TERBUKA',active=(),label='Besok')
++    assert not change.evaluate(**data(end=END_OF_DAY,shifts=[shift(),neighbor])).valid
++    neighbor.start=time(0,30)
++    assert change.evaluate(**data(end=END_OF_DAY,shifts=[shift(),neighbor])).valid
++
++
++def test_schema_contract_requires_rev006_objects():
++    assert len(contract.EXPECTED_TABLES)==33
++    assert {'daily_shifts','routine_service_policy_shifts','scheduling_periods'}<=contract.EXPECTED_TABLES
++    assert {'effective_shift_window_004b3','schedule_week_gap_rev006','guard_daily_shift_01g2a','require_loket_ticket_024h'}<=contract.EXPECTED_FUNCTIONS
++    assert 'require_loket_ticket_024h' in contract.EXPECTED_TRIGGERS

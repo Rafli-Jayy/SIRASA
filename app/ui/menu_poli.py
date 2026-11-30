@@ -279,7 +279,7 @@ def _pilihan_menu(duty: service.PoliDuty, info: dict) -> list:
         ):
             options.append(questionary.Choice("Panggil nomor berikutnya", value="call"))
         options.append(questionary.Choice("Aktifkan antrean tertunda", value="reactivate"))
-    if duty.attendance_id is not None and not duty.checked_out:
+    if duty.can_checkout:
         options.append(questionary.Choice("Selesai Bertugas / Check-out", value="checkout"))
     options.extend([
         questionary.Choice("Tampilkan layar antrean publik", value="public"),

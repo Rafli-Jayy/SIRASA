@@ -4,6 +4,7 @@ from ..db import open_connection
 from ..utils.permissions import require_role, AccessDenied
 from ..repositories import checkout_repo as repo
 from ..repositories.admin_repo import log_action
+from .checkout_rules import checkout_block
 
 
 class CheckoutValidationError(ValueError):
@@ -62,6 +63,11 @@ def check_out(session, assignment_id):
                 raise CheckoutValidationError('Pengendali antrean Poli tidak tersedia.')
             if repo.ongoing_poli(conn, duty, attendance_id):
                 raise CheckoutValidationError('Selesaikan panggilan Poli aktif yang menjadi tanggung jawab Anda.')
+        # Same transaction/operational lock as the existing checkout path.
+        status = repo.checkout_status(conn, attendance_id)
+        reason = checkout_block(*status) if status is not None else checkout_block(None, None)
+        if reason:
+            raise CheckoutValidationError(reason)
         if not repo.set_checkout(conn, attendance_id):
             raise CheckoutValidationError('Check-out sudah dilakukan dari terminal lain.')
         log_action(conn, session.user_id, 'CHECK_OUT', 'attendances', attendance_id,

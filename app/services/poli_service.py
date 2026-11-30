@@ -14,6 +14,7 @@ from typing import Any
 from . import voice_call_service as voice
 from .scheduling_rules import ShiftEnd
 from ..config import load_settings
+from .checkout_rules import checkout_block
 from ..utils.permissions import AccessDenied, require_role
 from ..session import UserSession
 from ..db import open_connection
@@ -41,6 +42,18 @@ class PoliDuty:
     clinic_active: bool
     shift_active: bool
     work_date: date
+    checkout_ended: bool | None = None
+    checkout_pending: int | None = None
+
+    @property
+    def checkout_reason(self) -> str | None:
+        if self.attendance_id is None or self.checked_out:
+            return 'Kehadiran tidak aktif.'
+        return checkout_block(self.checkout_ended, self.checkout_pending)
+
+    @property
+    def can_checkout(self) -> bool:
+        return self.checkout_reason is None
 
     @property
     def can_check_in(self) -> bool:
@@ -74,6 +87,7 @@ def _bentuk_penugasan(row: dict[str, Any]) -> PoliDuty:
         checked_out=row["checked_out_at"] is not None,availability=row["availability"],
         clinic_active=bool(row["clinic_active"]),shift_active=bool(row["shift_active"]),
         work_date=work_date,
+        checkout_ended=row.get("checkout_ended"), checkout_pending=row.get("checkout_pending"),
     )
 
 
