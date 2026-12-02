@@ -9,7 +9,7 @@ MONITOR_CHOICES=[('loket','Monitoring seluruh Loket'),('poli','Monitoring Poli &
 HISTORY_LABELS={'service':'Riwayat pendaftaran','calls':'Riwayat panggilan','tts':'Riwayat suara (TTS)','activity':'Log aktivitas','attendance':'Riwayat kehadiran'}
 MAIN_CHOICES=[('monitor','01  Monitoring Pelayanan'),('users','02  Manajemen Petugas'),
               ('facilities','03  Manajemen Fasilitas'),('schedules','04  Jadwal & Penugasan'),
-              ('attendance','05  Kehadiran & Kesiapan Petugas'),('history','06  Riwayat & Aktivitas Sistem'),('voice','07  Pengaturan Suara & Pengumuman'),('rollover','08  Penutupan Harian'),('operational','09  Monitoring Soft Closing & Auto Checkout'),('hsc','10  HSC · Kendali Khusus'),('logout','Logout')]
+              ('attendance','05  Kehadiran & Kesiapan Petugas'),('history','06  Riwayat & Aktivitas Sistem'),('voice','07  Pengaturan Suara & Pengumuman'),('rollover','08  Penutupan Harian'),('logout','Logout')]
 
 
 def label(value):

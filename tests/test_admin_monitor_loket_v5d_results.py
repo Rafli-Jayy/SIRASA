@@ -131,13 +131,14 @@ def test_readonly_snapshot_integration_contract(monkeypatch):
     monkeypatch.setattr(service.admin,'_authorize',lambda *_a: None)
     monkeypatch.setattr(service.repo,'clock',lambda _conn:__import__('datetime').datetime(2026,11,22,14,30))
     monkeypatch.setattr(service.repo,'attendance',lambda _conn,_day:[])
+    monkeypatch.setattr(service.repo,'active_service_dates',lambda _conn,_day:[])
     monkeypatch.setattr(service.repo,'loket',lambda _conn,_day:{'counters':[],'groups':[], 'waiting':[], 'streak':None})
     seen=[]
     monkeypatch.setattr(service.repo,'recent_loket_results',lambda _conn,_day:(seen.append(_day) or []))
     monkeypatch.setattr(service,'speaker_snapshot',lambda _conn:{'fresh':False})
     session=SimpleNamespace(role='ADMIN')
     data=service.snapshot(session,'loket')
-    assert data['recent_results']==[] and seen==[]
+    assert data['recent_results']==[] and seen==[data['day']]
     monkeypatch.setattr(service.repo,'totals',lambda _conn,_day:{'issued':0})
     service.snapshot(session,'dashboard')
-    assert seen==[]
+    assert seen==[data['day']]

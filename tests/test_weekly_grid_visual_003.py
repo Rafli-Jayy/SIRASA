@@ -56,7 +56,7 @@ def test_very_narrow_viewport_follows_day():
 
 def test_long_name_and_overnight_display_only():
     row=dict(id=9,name='夜間勤務 panjang sekali',start_time=time(22),end_time=time(6),is_active=True)
-    assert hours(row)=='22:00–06:00 (+1)'
+    assert hours(row)=='22:00–06:00'
     draft=WeeklyDraft((row,),{1:{9}},set(),str(START))
     assert all(get_cwidth(line)==34 for line in ''.join(s for _,s in grid_fragments(draft,34)).splitlines())
     with pytest.raises(ValueError):draft.validate(str(START),START) # current backend still rejects overnight

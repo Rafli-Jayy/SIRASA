@@ -6,8 +6,9 @@ from tools.preview_routine_schedule_001 import demo_masters, select_routine, par
 
 
 def test_active_master_only():
-    masters=demo_masters()+[dict(id=4,name='Lama',start_time=time(0),end_time=time(23,59),is_active=True),dict(id=5,name='Nonaktif',start_time=time(7),end_time=time(8),is_active=False)]
-    assert [x['id'] for x in available_masters(masters)]==[1,2,3]
+    # REV006 permits local windows shorter than 24h, not overnight or 24h.
+    masters=demo_masters()+[dict(id=4,name='Panjang',start_time=time(0),end_time=time(23,59),is_active=True),dict(id=5,name='Nonaktif',start_time=time(7),end_time=time(8),is_active=False),dict(id=6,name='Lintas hari',start_time=time(22),end_time=time(6),is_active=True),dict(id=7,name='Sehari penuh',start_time=time(0),end_time='24:00',is_active=True)]
+    assert [x['id'] for x in available_masters(masters)]==[4,1,2,3]
 
 
 def test_days_and_sort():

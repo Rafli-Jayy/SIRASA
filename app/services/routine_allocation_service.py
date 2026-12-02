@@ -1,8 +1,8 @@
 """ROUTINE-003: provisional adaptive facility preview, NEVER publication.
 
 Default one shift/person/day. Complete chains first (Loket + Poli + doctor).
-Conservative chronological greedy allocation, stable facility ID ordering and
-weekly planned duration preference. Not an optimal multi-shift solver.
+Chronological chain seeding with augmenting-path matching, stable facility ID
+ordering and weekly planned duration preference. Not a global optimal solver.
 """
 from collections import defaultdict
 from dataclasses import dataclass
@@ -59,6 +59,68 @@ def target_dates(today, mode, day=None):
     return tuple(start+timedelta(days=i) for i in range((stop-start).days+1))
 
 
+def _augment(target, choices, matching):
+    """Add one left-side item without dropping any previously matched item.
+
+    Breadth-first alternating paths prefer an immediately free candidate;
+    deterministic candidate order provides stable previews. Failure is read-only.
+    """
+    owner = {uid: item for item, uid in matching.items()}
+    queue = [target]
+    seen = {target}
+    predecessor = {}
+    for item in queue:
+        for uid in choices[item]:
+            if uid in predecessor:
+                continue
+            predecessor[uid] = item
+            if uid not in owner:
+                while True:
+                    left = predecessor[uid]
+                    previous = matching.get(left)
+                    matching[left] = uid
+                    if previous is None:
+                        return True
+                    uid = previous
+            other = owner[uid]
+            if other not in seen:
+                seen.add(other)
+                queue.append(other)
+    return False
+
+
+def _seed_day(allocators):
+    """Give each feasible shift a full chain before expanding facilities.
+
+    Earlier successful chains are never sacrificed. Reassignment is tentative:
+    commit a new seed only when all three role matchings can be extended.
+    """
+    roles = ('LOKET', 'POLI', 'DOKTER')
+    choices = {role: {} for role in roles}
+    destinations = {}
+    matches = {role: {} for role in roles}
+    for alloc in allocators:
+        if not alloc.active['LOKET'] or not alloc.active['POLI']:
+            continue
+        doctors = {}
+        for clinic in alloc.active['POLI']:
+            for uid, room in alloc.doctor_options(clinic['id'], alloc.pools['DOKTER']).items():
+                doctors.setdefault(uid, (clinic['id'], room))
+        destinations[alloc] = doctors
+        choices['DOKTER'][alloc] = tuple(doctors)
+        for role in ('LOKET', 'POLI'):
+            choices[role][alloc] = tuple(sorted(alloc.pools[role], key=lambda uid: (alloc.load[uid], uid)))
+        tentative = {role: dict(matches[role]) for role in roles}
+        if all(_augment(alloc, choices[role], tentative[role]) for role in roles):
+            matches = tentative
+    for alloc in matches['LOKET']:
+        doctor = matches['DOKTER'][alloc]
+        clinic, room = destinations[alloc][doctor]
+        alloc.assign('LOKET', alloc.active['LOKET'][0]['id'], matches['LOKET'][alloc])
+        alloc.assign('POLI', clinic, matches['POLI'][alloc])
+        alloc.assign('DOKTER', room, doctor)
+
+
 class _ShiftAllocator:
     """One tentative shift; state shared via daily used IDs and weekly load."""
     def __init__(self, shift, day, locations, room_clinics, staff, periods, eligibility, used, load):
@@ -87,21 +149,52 @@ class _ShiftAllocator:
         self.used.add(user)
         self.load[user] += self.duration
 
-    def candidates(self, room):
-        return self.available('DOKTER') & set(self.eligibility.get(room['id'], ()))
+    def doctor_options(self, clinic, pool):
+        """Ordered doctor -> room options for a single clinic."""
+        rooms = [(r['id'], pool & set(self.eligibility.get(r['id'], ())))
+                 for r in self.active['DOKTER'] if self.room_clinics.get(r['id']) == clinic]
+        options = {}
+        def doc_key(uid):
+            alternatives = {self.room_clinics.get(r['id']) for r in self.active['DOKTER']
+                            if uid in self.eligibility.get(r['id'], ())}
+            return (len(alternatives), self.load[uid], uid)
+        for room, candidates in sorted(rooms, key=lambda item: (len(item[1]), item[0])):
+            for uid in sorted(candidates, key=doc_key):
+                options.setdefault(uid, room)
+        return options
+
+    def own_doctors(self):
+        return {loc: uid for (role, loc), uid in self.assigned.items() if role == 'DOKTER'}
+
+    def replace_doctors(self, matches):
+        # Release only this shift's tentative doctor assignments; other shifts
+        # remain reserved. Recompute workload without double counting.
+        for loc, uid in self.own_doctors().items():
+            del self.assigned[('DOKTER', loc)]
+            self.used.remove(uid)
+            self.load[uid] -= self.duration
+        for loc, uid in matches.items():
+            self.assign('DOKTER', loc, uid)
 
     def add_clinic(self):
-        if not self.available('POLI'): return False
+        if not self.available('POLI'):
+            return False
+        own = self.own_doctors()
+        pool = self.available('DOKTER') | set(own.values())
+        matched = {self.room_clinics[room]: uid for room, uid in own.items()}
+        options = {r['id']: self.doctor_options(r['id'], pool) for r in self.active['POLI']}
         for clinic in self.active['POLI']:
-            if ('POLI',clinic['id']) in self.assigned: continue
-            rooms = [r for r in self.active['DOKTER'] if self.room_clinics.get(r['id'])==clinic['id'] and self.candidates(r)]
-            if not rooms: continue
-            room=min(rooms,key=lambda r:(len(self.candidates(r)),r['id']))
-            def doc_key(uid):
-                alternatives={self.room_clinics.get(r['id']) for r in self.active['DOKTER'] if uid in self.eligibility.get(r['id'],())}
-                return (len(alternatives),self.load[uid],uid)
-            self.assign('DOKTER',room['id'],min(self.candidates(room),key=doc_key))
-            self.assign('POLI',clinic['id'],self.pick(self.available('POLI')))
+            cid = clinic['id']
+            if ('POLI', cid) in self.assigned:
+                continue
+            tentative = dict(matched)
+            if not _augment(cid, options, tentative):
+                continue
+            old_room = {self.room_clinics[room]: room for room in own}
+            rooms = {old_room[c] if c in matched and matched[c] == uid else options[c][uid]: uid
+                     for c, uid in tentative.items()}
+            self.replace_doctors(rooms)
+            self.assign('POLI', cid, self.pick(self.available('POLI')))
             return True
         return False
 
@@ -113,19 +206,25 @@ class _ShiftAllocator:
                 return True
         return False
 
-    def seed(self):
-        # Establish a complete chain before consuming any additional resources.
-        if self.active['LOKET'] and self.available('LOKET') and self.add_clinic():
-            self.add_counter()
-
     def expand(self):
-        if not self.assigned: return
-        while self.add_clinic(): pass
-        while self.add_counter(): pass
-        for room in self.active['DOKTER']:
-            if ('DOKTER',room['id']) in self.assigned or ('POLI',self.room_clinics.get(room['id'])) not in self.assigned: continue
-            available=self.candidates(room)
-            if available: self.assign('DOKTER',room['id'],self.pick(available))
+        if not self.assigned:
+            return
+        while self.add_clinic():
+            pass
+        while self.add_counter():
+            pass
+        own = self.own_doctors()
+        pool = self.available('DOKTER') | set(own.values())
+        choices = {room['id']: tuple(sorted(pool & set(self.eligibility.get(room['id'], ())),
+                                           key=lambda uid: (self.load[uid], uid)))
+                   for room in self.active['DOKTER']
+                   if ('POLI', self.room_clinics.get(room['id'])) in self.assigned}
+        matches = dict(own)
+        for room in choices:
+            if room not in matches:
+                _augment(room, choices, matches)
+        if matches != own:
+            self.replace_doctors(matches)
 
     def result(self):
         results=[]
@@ -201,8 +300,7 @@ def build_preview(days, *, now, versions, masters, locations, room_clinics, staf
             try: validate_normal_change(now,new=ShiftWindow(day,r.start,r.end))
             except ValueError as exc: shifts.append(ShiftProposal(r,(),str(exc)));continue
             shifts.append(_ShiftAllocator(r,day,locations,room_clinics,staff,periods,eligibility,used,loads[week_bounds(day)[0]]))
-        for s in shifts:
-            if isinstance(s,_ShiftAllocator): s.seed()
+        _seed_day([s for s in shifts if isinstance(s, _ShiftAllocator)])
         for s in shifts:
             if isinstance(s,_ShiftAllocator): s.expand()
         shifts=[s.result() if isinstance(s,_ShiftAllocator) else s for s in shifts]

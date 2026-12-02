@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from pathlib import Path
-import importlib.util
 
 import pytest
 
@@ -175,67 +174,42 @@ def test_repeated_interface_error_keeps_polling_and_terminal_clean(monkeypatch, 
     assert BrokenDriver.calls >= 1
 
 
-def load_patcher():
-    filename = Path(__file__).resolve().parents[1] / "TERAPKAN_PATCH_001C.py"
-    spec = importlib.util.spec_from_file_location("patch_001c", filename)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+
+# Historical patch transformer is no longer distributed. Test the installed
+# repository contract directly; installer conflict protection is verified in
+# the current patch installer smoke tests, not via a removed installer.
+@pytest.mark.parametrize('module,scope', [('loket_repo','LOKET'),('poli_repo','POLI'),('admin_repo','ADMIN')])
+def test_repository_audit_then_single_notification(module,scope):
+    from importlib import import_module
+    repo=import_module('app.repositories.'+module)
+    conn=Connection()
+    repo.log_action(conn,1,'TEST','tickets',2,'fixture')
+    audit,notification=conn.cursor_object.statements
+    assert 'INSERT INTO sirasa.activity_logs' in audit[0]
+    assert audit[1]==(1,'TEST','tickets',2,'fixture')
+    assert notification==('SELECT pg_notify(%s, %s)',(CHANNEL,scope))
 
 
-def test_installer_rejects_conflicting_local_file_without_overwrite(tmp_path, monkeypatch):
-    patch = load_patcher()
-    (tmp_path / "app").mkdir()
-    (tmp_path / "app/realtime.py").write_text("# installed", encoding="utf-8")
-    # Tidak menimpa source yang belum cocok dengan hash baseline.
-    (tmp_path / "app/ui").mkdir()
-    mismatch = tmp_path / "app/ui/admin_workspace.py"
-    mismatch.write_text("# local changes", encoding="utf-8")
-    with pytest.raises(ValueError):
-        patch.install(tmp_path)
-    assert mismatch.read_text() == "# local changes"
-    assert not (tmp_path / ".sirasa_patch_backups").exists()
-
-
-def test_repo_patch_inserts_single_notification_after_audit():
-    patch = load_patcher()
-    samples = {
-        "LOKET": (
-            "from typing import Any\n" +
-            "                    (user_id, action, entity, entity_id, reason))\n\n\ndef queue_summary(connection):\n    pass\n",
-            "publish_change(connection, 'LOKET')",
-        ),
-        "POLI": (
-            "from typing import Any\n" +
-            '                    "VALUES (%s,%s,%s,%s,%s)", (user_id,action,entity,entity_id,reason))\n',
-            "publish_change(connection, 'POLI')",
-        ),
-        "ADMIN": (
-            "from typing import Any\n" +
-            "            (user_id, action, entity_name, entity_id, reason))\n",
-            "publish_change(connection, 'ADMIN')",
-        ),
-    }
-    for scope, (source, expected) in samples.items():
-        revised = patch.update_repo(source, scope=scope, filename=scope)
-        assert revised.count(expected) == 1
-        assert "from ..realtime import publish_change" in revised
+@pytest.mark.parametrize('module', ['loket_repo','poli_repo','admin_repo'])
+def test_repository_failed_audit_never_notifies(module,monkeypatch):
+    from importlib import import_module
+    from unittest.mock import Mock
+    repo=import_module('app.repositories.'+module)
+    conn=Connection()
+    notify=Mock()
+    monkeypatch.setattr(repo,'publish_change',notify)
+    monkeypatch.setattr(conn.cursor_object,'execute',Mock(side_effect=RuntimeError('audit failed')))
+    with pytest.raises(RuntimeError,match='audit failed'):
+        repo.log_action(conn,1,'TEST','tickets',2,'fixture')
+    notify.assert_not_called()
 
 
 def test_ui_polling_preserved_and_listen_hook_installed():
-    patch = load_patcher()
-    root = Path(__file__).resolve().parents[1]
-    for name, transform in (("admin_workspace.py", patch.update_ui_admin),
-                            ("loket_workspace.py", patch.update_ui_loket)):
-        path = root / "app" / "ui" / name
-        if not path.exists():
-            pytest.skip("File UI asli hanya ada setelah dipasang di root project SIRASA")
-        raw = path.read_text(encoding="utf-8")
-        if "listen_changes(self._realtime)" not in raw:
-            new = transform(raw)
-        else:
-            new = raw
-        assert "_realtime.wait(seen, delay)" in new
-        assert "listen_changes(self._realtime)" in new
-        assert "asyncio.to_thread(load)" in new
-        compile(new, str(path), "exec")
+    root=Path(__file__).resolve().parents[1]
+    for name in ('admin_workspace.py','loket_workspace.py'):
+        path=root/'app'/'ui'/name
+        source=path.read_text(encoding='utf-8')
+        assert '_realtime.wait(seen, delay)' in source
+        assert 'listen_changes(self._realtime)' in source
+        assert 'asyncio.to_thread(load)' in source
+        compile(source,str(path),'exec')

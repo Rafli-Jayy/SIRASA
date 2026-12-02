@@ -1,72 +1,51 @@
-"""UI COMPACT 004: dashboard tidak melebar mengikuti jendela terminal."""
-from datetime import date
-from io import StringIO
-
+"""Compact UI contract, on the actual prompt_toolkit workspaces."""
 import pytest
-from rich.console import Console
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.utils import get_cwidth
 
-from app.session import UserSession
-from app.ui.visual_components import baris_kartu, cetak_terbatas, lebar_konten
-
-
-@pytest.mark.parametrize('terminal_width,expected', [(60,56),(80,76),(120,88),(160,88)])
-def test_lebar_konten_tidak_full_stretch(terminal_width, expected):
-    assert lebar_konten(terminal_width) == expected
-
-
-@pytest.mark.parametrize('terminal_width', [60, 80, 120, 160])
-def test_kartu_ringkas_panjang_tidak_ikut_lebar_terminal(terminal_width):
-    output = StringIO()
-    c = Console(file=output, width=terminal_width, color_system=None)
-    cards = baris_kartu([
-        ('Loket terjadwal', 1, 'penugasan hari ini', 'cyan'),
-        ('Poli terjadwal', 0, 'penugasan hari ini', 'green'),
-        ('Dokter terjadwal', 0, 'penugasan hari ini', 'magenta'),
-    ], lebar=terminal_width)
-    cetak_terbatas(c, cards)
-    result = output.getvalue()
-    assert 'loket' in result.lower() and 'dokter' in result.lower()
-    assert max(len(line.rstrip()) for line in result.splitlines()) <= lebar_konten(terminal_width)
-    if terminal_width >= 80:
-        # Kartu memiliki ukuran tetap, bukan sepertiga ukuran layar.
-        assert '╭' in result
-        assert max(len(line.rstrip()) for line in result.splitlines()) < 80
+from app.ui.admin_controller import AdminController
+from app.ui.admin_preview import PreviewService
+from app.ui.admin_workspace import AdminWorkspace
+from app.ui.loket_workspace import Workspace, MenuState
+from app.ui import menu_loket
+from test_admin_workspace_019 import SESSION, View
+from test_loket_workspace_009 import ScreenOutput
+from workspace_fakes import info, current
 
 
-def test_dashboard_admin_lebar_besar_dibatasi(monkeypatch):
-    from app.ui import menu_admin
-    output = StringIO()
-    c = Console(file=output, width=160, color_system=None)
-    monkeypatch.setattr(menu_admin, 'console', c)
-    monkeypatch.setattr(menu_admin, 'clear_and_header', lambda *_: None)
-    report = {
-        'active_staff': 10, 'total_staff': 10, 'active_counters': 2,
-        'active_clinics': 2, 'active_rooms': 2, 'active_shifts': 3,
-        'today_date': date(2026, 11, 16),
-        'assignment_by_role': {'LOKET': 1, 'POLI': 0, 'DOKTER': 0},
-        'today_assignments': [
-            {'staff_name': 'Fajar Pradana', 'location_name': 'Loket 1',
-             'shift': 'Pagi', 'duty_type': 'LOKET', 'status': 'DITUGASKAN'},
-        ],
-    }
-    menu_admin._tampilkan_ringkasan_admin(
-        UserSession(1, 'seto_aji', 'Seto Aji', 'ADMIN'), report
-    )
-    result = output.getvalue()
-    assert 'Fajar Pradana' in result
-    assert 'Belum ada penugasan Dokter' in result
-    assert max(len(line.rstrip()) for line in result.splitlines()) <= 88
+def line(row):
+    return ''.join(t for _, t in row)
 
 
-def test_dashboard_loket_lebar_besar_dibatasi(monkeypatch):
-    from app.ui import panel_kerja
-    output = StringIO()
-    c = Console(file=output, width=160, color_system=None)
-    monkeypatch.setattr(panel_kerja, 'console', c)
-    panel_kerja.tampilkan_ringkasan(
-        petugas='Fajar Pradana', lokasi='Loket 1', shift='Pagi',
-        status='Siap melayani', angka=(('Prioritas', 2),('Reguler', 5)),
-        nomor_aktif='003 · Sedang dipanggil', langkah='Mulai pendaftaran',
-    )
-    assert '003' in output.getvalue()
-    assert max(len(line.rstrip()) for line in output.getvalue().splitlines()) <= 88
+@pytest.mark.parametrize('cols', [60, 80, 120, 160])
+def test_loket_dashboard_content_dibatasi(cols):
+    with create_pipe_input() as pipe:
+        v = Workspace('Petugas fiktif', input=pipe, output=ScreenOutput(40, cols))
+        assert v._content_width() == min(cols-2, 90)
+        v.state = MenuState(menu_loket.queue_page(info(waiting_reguler=5, current=current())))
+        rows, cursor = v._menu_rows()
+        rendered = [line(r) for r in rows]
+        assert all(get_cwidth(r) <= cols for r in rendered)
+        cards = [r.strip() for r in rendered if r.strip().startswith(('┌', '└'))]
+        assert cards and all(get_cwidth(r) <= min(cols-2, 90) for r in cards)
+        assert '001' in '\n'.join(rendered)
+        assert 'Pasien Hadir' in rendered[cursor]
+        assert sum('❯' in r for r in rendered) == 1
+
+
+@pytest.mark.parametrize('cols', [60, 80, 120, 160])
+def test_admin_dashboard_content_dibatasi(cols):
+    with create_pipe_input() as pipe:
+        v = AdminWorkspace('Admin fiktif', input=pipe, output=ScreenOutput(40, cols), motion_enabled=False)
+        v.page = AdminController(SESSION, View(), PreviewService()).dashboard()
+        v.mode = 'menu'
+        pages = v._dashboard_pages()
+        assert pages
+        rendered = [line(r) for page in pages for r in page]
+        assert all(get_cwidth(r) <= cols for r in rendered)
+        assert any('┌' in r for r in rendered)
+        for row in rendered:
+            if '┌' in row and '┐' in row:
+                assert get_cwidth(row[row.index('┌'):row.rindex('┐')+1]) <= min(cols-2, 100)
+        assert 'Jadwal' in line(v._menu_text())
+        assert 'Logout' in line(v._menu_text())

@@ -38,10 +38,10 @@ def test_seluruh_objek_wajib_ada_berarti_siap(stub_connection, monkeypatch):
     monkeypatch.setattr(system_service, "inspect_database", lambda conn, schema: _fake_inventory())
     report = system_service.check_database()
     assert report.connected and report.ready
-    assert report.table_count == 25
+    assert report.table_count == 40
     assert report.view_count == 4
-    assert report.function_count == 13
-    assert report.trigger_count == 11
+    assert report.function_count == 60
+    assert report.trigger_count == 41
 
 
 def test_tabel_hilang_menandai_belum_siap(stub_connection, monkeypatch):

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import importlib
-from datetime import time
+from datetime import date, time
 from types import SimpleNamespace
 
 
@@ -58,7 +58,7 @@ def test_menu_loket_pendaftaran_hanya_sekali_memanggil_service(monkeypatch):
         recorded.append(args); return original(*args)
     monkeypatch.setattr(ui.loket,'complete_registration',complete)
     View(['register','yes','back'],[(['123456','Nama Demo'],4)]).run('calls',ACTIVE)
-    assert recorded == [(SESSION,4,'123456','Nama Demo',4)]
+    assert recorded == [(SESSION,4,'123456','Nama Demo',3)]
 
 
 def test_menu_poli_pilih_satu_handler_aksi(monkeypatch):
@@ -84,14 +84,15 @@ def test_menu_admin_panggil_form_sesuai_jenis(monkeypatch):
 def test_helper_prioritas_loket_mencoba_sesuai_rasio(monkeypatch):
     from app.services import loket_service as service
     asked = []
-    def fake_select(conn, queue_id, category):
+    def fake_select(conn, queue_id, category, service_date):
+        assert service_date == date(2026,11,20)
         asked.append(category)
         return {"category": category, "call_cycles": 0}
     monkeypatch.setattr(service.repo, "next_waiting", fake_select)
-    service._pilih_nomor_menunggu(None, 1, 0)
+    service._pilih_nomor_menunggu(None, 1, 0,date(2026,11,20))
     assert asked == ["PRIORITAS"]
     asked.clear()
-    service._pilih_nomor_menunggu(None, 1, 2)
+    service._pilih_nomor_menunggu(None, 1, 2,date(2026,11,20))
     assert asked == ["REGULER"]
 
 

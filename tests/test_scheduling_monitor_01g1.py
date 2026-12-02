@@ -111,6 +111,7 @@ def db(monkeypatch):
         events.append(('load',c,day));return snapshot(day=day)
     monkeypatch.setattr(m,'_load_week_snapshot',load)
     monkeypatch.setattr(m.repo,'existing_assignments',lambda *args:[])
+    monkeypatch.setattr(m.repo,'stored_windows',lambda *args:[])
     return state
 
 

@@ -3,6 +3,7 @@ from .scheduling_rules import format_shift_clock
 from dataclasses import dataclass
 from datetime import date
 from ..repositories import shift_time_edit_repo as repo
+from ..repositories import holiday_repo
 from ..utils.permissions import require_role
 from . import shift_change_service as base
 from .scheduling_rules import WIB, validate_normal_change
@@ -25,6 +26,8 @@ def _prepare(conn, session, day, daily_id, start, end):
         raise ValueError('Integrasi pembaca jam dan migrasi edit jam belum terverifikasi. Simpan dinonaktifkan.')
     if type(day) is not date or type(daily_id) is not int or daily_id <= 0:
         raise ValueError('Identitas shift tidak valid.')
+    if day in holiday_repo.dates(conn, day, day):
+        raise ValueError('Tanggal merupakan hari libur aktif. Jam shift tidak dapat diubah.')
     now = base.generator.database_now(conn).astimezone(WIB)
     duties = base.repo.duties(conn, day)
     impact = base.read_impact(conn, now, day, daily_id, start, end, duties=duties)

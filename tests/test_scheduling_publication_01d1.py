@@ -20,6 +20,7 @@ def pipeline(monkeypatch):
     conn = object()
     monkeypatch.setattr(repo,'lock_publication',lambda c: events.append('lock'))
     monkeypatch.setattr(svc.generator_repo,'existing_assignments',lambda c,b,e: ())
+    monkeypatch.setattr(svc.generator_repo,'stored_windows',lambda c,b,e: ())
     # supply real begin/end properties for snapshot
     monkeypatch.setattr(svc,'_load_week_snapshot',lambda c,s,d: events.append('snapshot') or SimpleNamespace(begin=plan.begin,end=plan.end,slots=tuple(p.slot for p in plan.slots)))
     monkeypatch.setattr(svc.generator_repo,'database_now',lambda c: NOW)

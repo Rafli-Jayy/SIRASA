@@ -87,7 +87,10 @@ def test_sql_uses_snapshot_and_legacy_fallback(guard):
     assert 'ds.id IS NULL' in sql
     assert "da.status='TERJADWAL'" in sql
     assert 'end_time <= start_time' in sql
-    assert "INTERVAL '1 day'" in sql
+    # 24:00 is a same-day exclusive end, not an overnight interval.
+    assert "INTERVAL '1 day'" not in sql
+    assert "start_time = TIME '00:00' AND end_time = TIME '24:00'" in sql
+    assert 'work_date + end_time' in sql
     assert "> (statement_timestamp() AT TIME ZONE 'Asia/Jakarta')" in sql
 
 

@@ -19,44 +19,67 @@ def active(**kw):
 def labels(page):return '\n'.join(t for _,t in page.lines)
 def actions(page):return [c.value for c in page.choices]
 
-@pytest.mark.parametrize('state,kw,expected',[
-    ('OPEN',{},'SIAP MELAYANI'),('PREP',{},'PERSIAPAN SHIFT'),
-    ('OPEN',{'attendance_id':None},'BELUM CHECK-IN'),('OPEN',{'availability':'BELUM_SIAP'},'BELUM SIAP'),
-    ('OPEN',{'availability':'ISTIRAHAT','rest_until':NOW+timedelta(seconds=60)},'ISTIRAHAT'),
-    ('ENDED',{'checkout_seconds':42},'AUTO CHECK-OUT'),('ENDED',{},'SHIFT BERAKHIR'),
-    ('BLOCKED',{},'PENUGASAN TIDAK TERSEDIA'),('OPEN',{'checked_out_at':NOW},'SUDAH CHECK-OUT'),
+@pytest.mark.parametrize('state,kw,expected,mutation',[
+    ('OPEN',{},'Status: SIAP',None),('PREP',{},'Persiapan H-15',None),
+    ('OPEN',{'attendance_id':None},'Belum check-in','checkin'),
+    ('OPEN',{'availability':'BELUM_SIAP'},'Status: BELUM_SIAP','ready'),
+    ('OPEN',{'availability':'ISTIRAHAT','rest_until':NOW+timedelta(seconds=60)},'Istirahat sampai',None),
+    ('ENDED',{'checkout_seconds':42},'Auto check-out: 42 detik',None),
+    ('ENDED',{},'Shift telah berakhir',None),
+    ('BLOCKED',{},'Penugasan tidak tersedia',None),
+    ('OPEN',{'checked_out_at':NOW},'Status: Check-out',None),
 ])
-def test_status_and_stable_readonly_menu(state,kw,expected):
-    page=ui.dashboard(data(state=state,**kw));assert expected in labels(page)
-    assert 'patient_status' in actions(page) and not any(isinstance(a,tuple) for a in actions(page))
+def test_status_and_stable_readonly_menu(state,kw,expected,mutation):
+    page=ui.dashboard(data(state=state,**kw))
+    assert expected in labels(page)
+    assert actions(page)==([mutation] if mutation else [])+['history','shift','back','logout']
 
 
 def test_allocation_handover_and_accept():
     row=active(status='DIPANGGIL',examination_id=None,accepted=False)
-    assert 'MENUNGGU SERAH TERIMA' in labels(ui.dashboard(data([row])))
-    assert 'patient_status' in actions(ui.dashboard(data([row])))
+    page=ui.dashboard(data([row]))
+    assert 'Dialokasikan · menunggu Poli' in labels(page)
+    assert actions(page)==['history','shift','back','logout']
+    assert 'Pasien Demo' not in labels(page) and '123456' not in labels(page)
     row=dict(row,status='DILAYANI');page=ui.dashboard(data([row]))
-    assert 'SIAP DITERIMA' in labels(page) and ('patient',11) in actions(page)
+    assert 'Menunggu penerimaan' in labels(page) and ('patient',11) in actions(page)
     assert 'Terima pasien' in page.choices[0].title
     row=dict(row,accepted=True);page=ui.dashboard(data([row]))
     assert 'Persiapan pemeriksaan' in page.choices[0].title
-    assert 'patient_status' in actions(ui.dashboard(data([row],state='PREP')))
+    assert actions(ui.dashboard(data([row],state='PREP')))==['history','shift','back','logout']
 
 
 def test_active_timer_progress_and_privacy():
     page=ui.dashboard(data([active()],metrics=dict(completed=8,average_seconds=720,progress=dict(resume_step=3,saved_mask=3))))
     assert 'Durasi: 00:08:24' in labels(page) and 'Tahap 03/06' in labels(page)
     assert '2/5 bagian tersimpan' in labels(page) and 'Selesai: 8' in labels(page) and 'Rata-rata: 00:12:00' in labels(page)
-    assert 'Pasien Demo' not in labels(page) and '123456' not in labels(page)
+    # Current examination UI displays fictional identity after handover, not before.
+    assert 'Pasien Demo' in labels(page) and 'ID simulasi: 123456' in labels(page)
     assert ('patient',11) in actions(page)
     assert 'Progres draft belum tersedia' in labels(ui.dashboard(data([active()])))
 
 
 def test_unknown_and_conflicting_claim():
     assert 'Selesai: —' in labels(ui.dashboard(data()))
+    assert 'Rata-rata: —' in labels(ui.dashboard(data(metrics=dict(completed=0,average_seconds=None))))
+    assert 'Selesai: 0' in labels(ui.dashboard(data(metrics=dict(completed=0,average_seconds=None))))
     for rows in ([active(examiner_id=77)],[active(),active(queue_id=12)]):
-        page=ui.dashboard(data(rows));assert 'patient_status' in actions(page) and not any(isinstance(a,tuple) for a in actions(page))
-    assert actions(ui.status_page(data([active()])))==['back']
+        page=ui.dashboard(data(rows,metrics=dict(progress=dict(resume_step=3,saved_mask=3))))
+        assert actions(page)==['history','shift','back','logout']
+        assert 'bagian tersimpan' not in labels(page) and 'Durasi:' not in labels(page)
+
+
+@pytest.mark.parametrize('kw',[{'attendance_id':None},{'checked_out_at':NOW}])
+def test_no_progress_without_active_attendance(kw):
+    page=ui.dashboard(data([active()],metrics=dict(progress=dict(resume_step=6,saved_mask=31)),**kw))
+    assert 'bagian tersimpan' not in labels(page)
+
+
+def test_duration_missing_and_review_progress():
+    page=ui.dashboard(data([active(started_at=None)],metrics=dict(progress=dict(resume_step=6,saved_mask=31))))
+    assert 'Durasi: —' in labels(page) and 'Tahap 06/06 · 5/5 bagian tersimpan' in labels(page)
+    page=ui.dashboard(data([active(started_at=NOW+timedelta(seconds=1))]))
+    assert 'Durasi: 00:00:00' in labels(page)
 
 
 def test_scope_and_readonly_queries(monkeypatch):

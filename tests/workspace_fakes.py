@@ -95,6 +95,8 @@ def service(monkeypatch, *, start=None, waiting=2):
 
 
 def dashboard_reads(monkeypatch):
+    # This fixture represents a login with no older unclosed shift.
+    monkeypatch.setattr(ui.checkout,'pending',lambda *_:[])
     def duty(session, assignment_id):
         return next(d for d in ui.loket.list_duties(session) if d.assignment_id == assignment_id)
     monkeypatch.setattr(ui.loket, 'dashboard_status', lambda sess, ident: info(duty=duty(sess, ident), upcoming=[]))

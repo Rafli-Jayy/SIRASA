@@ -108,7 +108,7 @@ def test_legacy_role():
 def test_past_no_snapshot():
     assert build(today=MON+timedelta(days=1)).blockers
 
-@pytest.mark.parametrize('masters',[[],[master(active=False)],[master(start=time(6))]])
+@pytest.mark.parametrize('masters',[[],[master(active=False)],[master(start=time(13))]])
 def test_invalid_master(masters):
     d=data(); d['masters']=masters
     assert build(d).blockers
@@ -134,7 +134,10 @@ def fake_repo(monkeypatch,d=None):
     r=Mock(); r.check_database.return_value=TODAY; r.account_status.return_value=('ADMIN',True)
     r.snapshot.return_value=data() if d is None else d
     r.insert_period.return_value=10; r.insert_daily.return_value=20
-    monkeypatch.setattr(svc,'repo',r); return r
+    monkeypatch.setattr(svc,'repo',r)
+    # Empty independent neighboring duty/snapshot input for this isolated week.
+    monkeypatch.setattr(svc,'read_neighbor_context',lambda c,b,e:((),()))
+    return r
 
 
 def test_preview_read_only(monkeypatch):

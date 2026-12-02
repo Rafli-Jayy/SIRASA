@@ -67,6 +67,7 @@ def test_preview_loads_mapping_on_same_connection(monkeypatch):
     monkeypatch.setattr(gen,'_read_week_on_connection',lambda conn,*_: data if conn is c else pytest.fail('wrong connection'))
     monkeypatch.setattr(grepo,'database_now',lambda conn: NOW if conn is c else pytest.fail('wrong connection'))
     monkeypatch.setattr(grepo,'existing_assignments',lambda conn,*_: () if conn is c else pytest.fail('wrong connection'))
+    monkeypatch.setattr(grepo,'stored_windows',lambda conn,*_: () if conn is c else pytest.fail('wrong connection'))
     def mapping(conn):
         assert conn is c; events.append('mapping'); return {1:{11}}
     monkeypatch.setattr(grepo,'doctor_room_eligibility',mapping)
@@ -84,6 +85,7 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(pub,'_load_week_snapshot',lambda conn,*_: events.append('snapshot') or data)
     monkeypatch.setattr(grepo,'database_now',lambda conn: NOW)
     monkeypatch.setattr(grepo,'existing_assignments',lambda conn,*_: ())
+    monkeypatch.setattr(grepo,'stored_windows',lambda conn,*_: () if conn is c else pytest.fail('wrong connection'))
     def read(conn):
         assert conn is c and events[:2]==['lock','snapshot']; events.append('mapping'); return mapping
     monkeypatch.setattr(grepo,'doctor_room_eligibility',read)
@@ -137,4 +139,5 @@ def test_publication_locks_eligibility_before_reads():
         def execute(self,sql,params=()): calls.append(' '.join(sql.split()))
     prepo.lock_publication(SimpleNamespace(cursor=lambda: Cursor()))
     assert 'duty_assignments IN SHARE ROW EXCLUSIVE MODE' in calls[2]
-    assert 'sirasa.doctor_clinic_eligibility IN SHARE MODE' in calls[3]
+    assert 'sirasa.doctor_clinic_eligibility' in calls[3] and calls[3].endswith(' IN SHARE MODE')
+    assert 'sirasa.daily_shifts' in calls[3]

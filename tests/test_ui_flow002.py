@@ -16,7 +16,7 @@ def _loket(*, checked_in=True):
 def _poli(*, checked_in=True):
     return PoliDuty(9, 4, 'Poli Umum', 5, 'Pagi', time(8), time(12),
                     True, 10 if checked_in else None, False,
-                    'AKTIF' if checked_in else None, True, True)
+                    'AKTIF' if checked_in else None, True, True,date(2026,11,20))
 
 
 def _values(options):
@@ -57,23 +57,14 @@ def test_loket_tetap_pada_penugasan_selepas_aksi(monkeypatch):
     assert selected == [4,4]
 
 
-def test_poli_tetap_pada_penugasan_selepas_refresh(monkeypatch):
-    from app.ui import menu_poli as ui
+def test_poli_compatibility_routes_same_session(monkeypatch):
+    # Compatibility entrypoint must delegate the same session to the active controller.
+    from app.ui import menu_poli as ui, menu_clinical
     session = UserSession(8, 'nadya', 'Nadya', 'POLI')
-    duty = _poli()
-    other = PoliDuty(11, 6, 'Poli Gigi', 5, 'Pagi', time(8), time(12),
-                     True, 12, False, 'AKTIF', True, True)
-    selected = []
-    moves = iter(['refresh', 'logout'])
-    monkeypatch.setattr(ui.service, 'list_duties', lambda *_: [duty, other])
-    monkeypatch.setattr(ui, '_pilih_penugasan', lambda *_: duty)
-    monkeypatch.setattr(ui.service, 'overview', lambda *args: (
-        selected.append(args[1]) or {'counts': {}, 'current': []}
-    ))
-    monkeypatch.setattr(ui, '_tampilkan_dashboard_poli', lambda *_: None)
-    monkeypatch.setattr(ui, '_choose', lambda *_: next(moves))
+    selected=[]
+    monkeypatch.setattr(menu_clinical,'run_clinical_dashboard',lambda session: selected.append(session))
     ui.run_poli_dashboard(session)
-    assert selected == [9, 9]
+    assert selected==[session]
 
 
 def test_admin_dashboard_ringkasan_tidak_mengarang_kehadiran(monkeypatch):

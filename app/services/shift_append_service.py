@@ -58,6 +58,8 @@ def _options(conn, session, day):
     now=gen.database_now(conn).astimezone(WIB)
     if day<now.date():
         raise AppendError('Tanggal sudah berlalu.')
+    if 'Hari libur resmi' in allocation_repo.protected_dates(conn, day, day).get(day, ()):
+        raise AppendError('Tanggal merupakan hari libur aktif. Batalkan libur melalui alur resmi terlebih dahulu.')
     begin,end=week_bounds(day)
     period=repo.period(conn,begin)
     daily,assign=calendar_repo.read(conn,day,day)

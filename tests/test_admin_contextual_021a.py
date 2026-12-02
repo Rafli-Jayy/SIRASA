@@ -10,7 +10,7 @@ from app.ui import admin_dashboards as ui
 from app.ui.admin_controller import AdminController
 from app.ui.admin_preview import PreviewService
 from app.ui.admin_monitor import MonitoringController
-from app.ui.admin_schedule import ScheduleController, today_wib
+from app.ui.admin_scheduling_01d2 import SchedulingController
 from app.services import admin_dashboard_service as svc
 from app.repositories import admin_dashboard_repo as repo
 from test_admin_workspace_019 import View, SESSION
@@ -37,10 +37,11 @@ def test_submenus_refresh_after_create():
 
 
 def test_schedule_dashboard_only_preview():
-    s=PreviewService();day=today_wib();s.create_weekly_schedule(SESSION,2,day.isoweekday(),1,'LOKET',1,str(day),None)
-    v=View(['back']);asyncio.run(AdminController(SESSION,v,s).group('schedules'))
-    assert v.pages[0].metrics['Baru']==1 and not s.rows['daily']
-    assert any('Perlu dibuat' in x for _,lines in v.pages[0].cards for x in lines)
+    s=PreviewService();before=deepcopy(s.rows)
+    v=View(['back']);asyncio.run(SchedulingController(AdminController(SESSION,v,s)).choose())
+    assert [key for key,_ in v.pages[0].choices]==['wizard','monitor','availability','settings','back']
+    assert s.rows==before
+    assert 'Pilih' in str(v.pages[0].cards) or 'PILIH' in str(v.pages[0].cards)
 
 
 def test_history_aggregates_not_limit(monkeypatch):
@@ -91,10 +92,17 @@ def test_error_not_fake_zero():
     assert p.error and not p.cards and not p.metrics and 'tidak tersedia' in p.notice
 
 
-def test_session_summary_and_history_navigation():
-    s=PreviewService();day=today_wib();s.create_weekly_schedule(SESSION,4,day.isoweekday(),1,'DOKTER',1,str(day),None)
-    s.schedule_generate(SESSION)
-    v=View(['back'],[dict(begin=str(day),end=str(day))]);asyncio.run(ScheduleController(AdminController(SESSION,v,s)).sessions())
-    assert v.pages[0].card_metrics[0][0][1]==1
+def test_session_summary_and_history_navigation(monkeypatch):
+    # Active scheduling route: monitor opens the calendar, without the removed
+    # legacy session controller. Verify routing without invoking its DB reads.
+    from app.ui import admin_schedule_flow_004
+    seen=[]
+    class Calendar:
+        def __init__(self,parent): self.parent=parent
+        async def choose(self): seen.append(self.parent.session)
+    monkeypatch.setattr(admin_schedule_flow_004,'ScheduleCalendarController',Calendar)
+    s=PreviewService();before=deepcopy(s.rows)
+    v=View(['monitor','back']);asyncio.run(SchedulingController(AdminController(SESSION,v,s)).choose())
+    assert seen==[SESSION] and s.rows==before
     v=View(['tts','back','back']);asyncio.run(MonitoringController(AdminController(SESSION,v,s)).histories())
     assert all(p.card_metrics for p in v.pages)

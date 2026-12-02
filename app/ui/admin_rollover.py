@@ -14,12 +14,15 @@ def plan_page(plan):
         choices.append(('close', 'Tutup antrean lama yang aman'))
     if plan.registrations:
         choices.append(('registration', 'Tinjau & tutup satu pendaftaran'))
+    if plan.recoverable:
+        choices.append(('recovery', 'Tinjau pelayanan tertinggal'))
     return Page(
         'PREVIEW PENUTUPAN HARIAN',
         cards=[('TANGGAL ' + str(plan.day), [
             f'Aman ditutup: {len(plan.safe)} tiket',
             f'Pendaftaran perlu konfirmasi: {len(plan.registrations)}',
-            f'Kasus terlindungi: {len(plan.protected)}',
+            f'Kandidat pemulihan (konfirmasi terpisah): {len(plan.recoverable)}',
+            f'Kasus terlindungi: {len(plan.protected)-len(plan.recoverable)}',
             f'TTS menunggu: {len(plan.pending)} · Diproses: {len(plan.audio)-len(plan.pending)}',
             'Pemeriksaan/pengalihan dan TTS sedang diproses tidak diubah.',
         ])],
@@ -83,7 +86,7 @@ class RolloverController:
                       r['counter_name'] or r['room_name'] or '—',
                       r['poli_status'] or r['loket_status'] or '—',
                       r['visit_status'] or r['service_result'] or '—',
-                      classify(r)) for r in plan.rows],
+                      ('TINJAU PEMULIHAN' if r in plan.recoverable else classify(r))) for r in plan.rows],
                     [('num', 'Nomor', 6, 5, False),
                      ('loc', 'Lokasi', 19, 8, True),
                      ('queue', 'Antrean', 16, 10, True),
@@ -105,6 +108,8 @@ class RolloverController:
                     await self.p.message('PENUTUPAN HARIAN',
                                          f'{n} tiket dibatalkan, {a} event suara dilewati.',
                                          success=True)
+            elif action == 'recovery':
+                await self.recover(plan)
             elif action == 'registration':
                 v = await self.p.view.form(
                     'TINJAU PENDAFTARAN LAMA',
@@ -137,3 +142,30 @@ class RolloverController:
                     await self.p.message('PENUTUPAN PENDAFTARAN',
                                          'Pendaftaran lama ditutup dan klaim dilepas.',
                                          success=True)
+
+    async def recover(self, plan):
+        if not plan.recoverable:
+            return
+        chosen = await self.p.view.menu(Page(
+            'PELAYANAN TERTINGGAL',
+            cards=[('VERIFIKASI', ['Belum diterima Dokter; tidak ada pemeriksaan atau transfer.',
+                'Pastikan pelayanan benar-benar telah dihentikan. Tidak ada reset data.'])],
+            choices=[(r['daily_number'], f"{r['daily_number']:03d} · {r['room_name'] or 'Ruang'}")
+                     for r in plan.recoverable] + [BACK], breadcrumb=BREAD))
+        if chosen in (None, 'back'):
+            return
+        if type(chosen) is not int or not any(r['daily_number'] == chosen for r in plan.recoverable):
+            raise AdminValidationError('Nomor kandidat tidak valid.')
+        values = await self.p.view.form('ALASAN PEMBATALAN', [Field('reason', 'Alasan Admin (10–200 karakter)')],
+                                       notice='Jangan masukkan nama atau identitas pasien.')
+        if values is None:
+            return
+        yes = await self.p.view.menu(Page('KONFIRMASI PEMULIHAN',
+            cards=[('BATALKAN PELAYANAN', [f'{plan.day} · nomor {chosen:03d}',
+                'Saya memastikan pelayanan telah dihentikan dan pasien belum diperiksa.',
+                'Tiket, kunjungan, dan antrean Poli dibatalkan; klaim ruang dilepas.',
+                'Pendaftaran Loket dan seluruh histori dipertahankan.'])],
+            choices=[BACK, ('yes', 'Ya, batalkan pelayanan ini')], breadcrumb=BREAD))
+        if yes == 'yes':
+            await self.p.call('rollover_recover', plan, chosen, values['reason'])
+            await self.p.message('PEMULIHAN PELAYANAN', f'Nomor {chosen:03d} dibatalkan; histori dipertahankan.', success=True)

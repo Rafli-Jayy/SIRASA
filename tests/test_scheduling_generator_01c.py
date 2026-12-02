@@ -182,28 +182,32 @@ def test_read_uses_same_snapshot(monkeypatch):
     def now(c):
         assert c is conn; calls.append('now'); return NOW.astimezone(timezone.utc)
     def existing(c,b,e):
-        assert c is conn and b == MON and e == MON+timedelta(days=6)
+        assert c is conn and b == MON-timedelta(days=2) and e == MON+timedelta(days=8)
         calls.append('existing'); return []
     monkeypatch.setattr(svc,'_read_week_on_connection',inputs)
     monkeypatch.setattr(repo,'database_now',now)
     monkeypatch.setattr(repo,'existing_assignments',existing)
+    def stored(c,b,e):
+        assert c is conn and (b,e)==(MON-timedelta(days=2),MON+timedelta(days=8))
+        calls.append('stored'); return []
+    monkeypatch.setattr(repo,'stored_windows',stored)
     assert svc._preview_on_connection(conn,ADMIN,MON).slots[0].state == 'USULAN'
-    assert calls == ['input','now','existing']
+    assert calls == ['input','now','existing','stored']
 
 
 def test_repo_parameterized_and_read_only():
     class Cursor:
-        description = [SimpleNamespace(name='id')]
+        description = [SimpleNamespace(name='id'),SimpleNamespace(name='end_time')]
         def __enter__(self): return self
         def __exit__(self,*args): return False
         def execute(self,sql,params=()): calls.append((' '.join(sql.split()),params))
         def fetchone(self): return (NOW,)
-        def fetchall(self): return [(1,)]
+        def fetchall(self): return [(1,'12:00:00')]
     class Conn:
         def cursor(self): return Cursor()
     calls = []
     assert repo.database_now(Conn()) == NOW
-    assert repo.existing_assignments(Conn(),MON,MON+timedelta(days=6)) == [{'id':1}]
+    assert repo.existing_assignments(Conn(),MON,MON+timedelta(days=6)) == [{'id':1,'end_time':time(12)}]
     assert all(q.startswith('SELECT ') for q,p in calls)
     assert calls[-1][1] == (MON,MON+timedelta(days=6))
     assert "da.status='TERJADWAL'" in calls[-1][0]

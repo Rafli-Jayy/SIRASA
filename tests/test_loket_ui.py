@@ -1,5 +1,5 @@
 """Nama lokasi, status manusiawi, dan router Loket tetap kompatibel."""
-from workspace_fakes import ACTIVE, UNATTENDED, SESSION, View
+from workspace_fakes import ACTIVE, UNATTENDED, SESSION, View, dashboard_reads
 from app.ui import loket as ui, dashboard
 
 
@@ -14,6 +14,7 @@ def test_belum_checkin():
 
 
 def test_tanpa_penugasan_bisa_logout(monkeypatch):
+    dashboard_reads(monkeypatch)
     monkeypatch.setattr(ui.loket,'list_duties',lambda *_:[])
     v=View(['logout']); v.run()
     assert 'Belum ada penugasan' in ' '.join(t for _,t in v.pages[0].lines)

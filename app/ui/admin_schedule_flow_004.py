@@ -62,8 +62,16 @@ class ScheduleFlowController:
             if action=='special':
                 val=await self.view.form('TANGGAL PELAYANAN',[Field('day','Tanggal YYYY-MM-DD',str(today+timedelta(days=1)))])
                 if val is None: continue
-                day=date.fromisoformat(val['day'].strip())
-            days=await self.parent.call(flow.dates,'next' if action=='period_next' else action,day)
+                try:
+                    day=date.fromisoformat(val['day'].strip())
+                except ValueError:
+                    await self.message('TANGGAL TIDAK VALID','Gunakan tanggal YYYY-MM-DD yang valid.',error=True)
+                    continue
+            try:
+                days=await self.parent.call(flow.dates,'next' if action=='period_next' else action,day)
+            except ValueError as exc:
+                await self.message('TANGGAL TIDAK VALID',str(exc),error=True)
+                continue
             await self.work(flow.Request(days),special=action=='special')
 
     async def adjust_days(self,targets,selected):
@@ -252,7 +260,14 @@ class ScheduleCalendarController:
             elif action=='date':
                 v=await self.view.form('PILIH TANGGAL',[Field('day','Tanggal YYYY-MM-DD',str(day))])
                 if v is not None:
-                    day=date.fromisoformat(v['day'].strip());await self.day(day)
+                    try:
+                        target=date.fromisoformat(v['day'].strip())
+                        week_bounds(target)
+                    except (ValueError, OverflowError):
+                        await self.view.menu(Page('TANGGAL TIDAK VALID',notice='Gunakan tanggal YYYY-MM-DD dalam rentang kalender.',error=True,choices=[BACK],breadcrumb=CAL_BREAD))
+                        continue
+                    day=target
+                    await self.day(day)
             elif action in report.days:await self.day(action)
 
     async def day(self,day):

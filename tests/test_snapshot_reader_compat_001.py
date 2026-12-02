@@ -21,7 +21,7 @@ def test_master_comparison():
 def db(monkeypatch):
     conn=MagicMock()
     cur=conn.cursor.return_value.__enter__.return_value
-    cur.fetchall.return_value=[(EDITED.daily_id,EDITED.start,EDITED.end,EDITED.status,True)]
+    cur.fetchall.return_value=[(EDITED.daily_id,EDITED.start,EDITED.end.isoformat(),EDITED.status,True)]
     monkeypatch.setattr(compat.edit_repo,'source_ready',lambda:True)
     monkeypatch.setattr(compat.edit_repo,'database_ready',lambda c:True)
     return conn,cur
@@ -33,7 +33,7 @@ def test_actual_snapshot(db):
     assert cur.execute.call_args.args[1]==(DAY,2)
 
 
-@pytest.mark.parametrize('row',[[],[(98,time(13),time(16),'TERBUKA',True)],[(99,time(12),time(16),'TERBUKA',True)],[(99,time(13),time(16),'DITUTUP',True)],[(99,time(13),time(16),'TERBUKA',False)],[(99,time(13),time(16),'TERBUKA',True)]*2])
+@pytest.mark.parametrize('row',[[],[(98,time(13),'16:00:00','TERBUKA',True)],[(99,time(12),'16:00:00','TERBUKA',True)],[(99,time(13),'16:00:00','DITUTUP',True)],[(99,time(13),'16:00:00','TERBUKA',False)],[(99,time(13),'16:00:00','TERBUKA',True)]*2])
 def test_reject_inconsistent_snapshot(db,row):
     conn,cur=db;cur.fetchall.return_value=row
     assert not compat.verified_snapshot(conn,EDITED,MASTER)
@@ -71,11 +71,13 @@ def test_append_options(db,monkeypatch):
     daily=dict(id=99,work_date=DAY,shift_id=2,shift_index=1,name='Siang',start_time=time(13),end_time=time(16),status='TERBUKA',period_status='PUBLISHED')
     monkeypatch.setattr(append.management,'_authorized',lambda *a:None)
     monkeypatch.setattr(append.gen,'database_now',lambda c:NOW)
+    monkeypatch.setattr(append.allocation_repo,'protected_dates',lambda *a:{})
     monkeypatch.setattr(append.repo,'period',lambda *a:dict(id=1,status='PUBLISHED',published_from=DAY))
     monkeypatch.setattr(append.calendar_repo,'read',lambda *a:([daily],[]))
     monkeypatch.setattr(append.calendar,'build_calendar',lambda *a:type('Calendar',(),{'on':lambda self,d:(replace(EDITED,assignments=({'id':10,'status':'TERJADWAL'},)),)})())
     monkeypatch.setattr(append.inputs,'shifts',lambda *a:[MASTER,dict(id=4,name='Sore',start_time=time(16,30),end_time=time(20),is_active=True)])
     monkeypatch.setattr(append.repo,'dependencies',lambda *a:[])
+    monkeypatch.setattr(append,'read_neighbor_context',lambda c,b,e:((),()))
     result=append._options(conn,ADMIN,DAY)
     assert result.candidates[1].reason==''
     assert result.index==2

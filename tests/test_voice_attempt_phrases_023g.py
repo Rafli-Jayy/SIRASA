@@ -26,7 +26,10 @@ def test_announcement_uses_attempt_and_location(stage, place, field, attempt, op
     assert result.startswith(opening)
     assert f'{ending} {place}.' in result
     assert result.count('nol nol satu') == 1
-    assert 'RAHASIA' not in result
+    if stage == 'POLI':
+        assert result.count('atas nama PASlEN RAHASIA') == 1
+    else:
+        assert 'RAHASIA' not in result
     assert len(result) <= 500
 
 

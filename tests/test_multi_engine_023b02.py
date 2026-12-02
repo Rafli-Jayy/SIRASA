@@ -44,7 +44,23 @@ def test_inventory_only_cached_and_safe(tmp_path,monkeypatch):
     for repo_name,rev,name in [(assets.MODEL_REPO,assets.MODEL_REV,assets.MODEL_FILE),(assets.VOICE_REPO,assets.VOICE_REV,assets.VOICES['announcer'])]:
         p=assets.cached(repo_name,rev,name);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b'x')
     local=tmp_path/'pocket'/'voices';local.mkdir(parents=True);(local/'formal.wav').write_bytes(b'x')
-    (local/'escape.wav').symlink_to(tmp_path/'outside.wav');(tmp_path/'outside.wav').write_bytes(b'x')
+    assert assets.discover(tmp_path)[0]['voices']==['announcer','local:formal.wav']
+    with pytest.raises(ValueError): assets.voice_path(tmp_path,'local:../outside.wav')
+
+
+def test_inventory_rejects_symlink_escape(tmp_path,monkeypatch):
+    monkeypatch.setattr(assets,'CACHE',tmp_path/'cache'); monkeypatch.setattr(assets,'find_spec',lambda _:True)
+    for repo_name,rev,name in [(assets.MODEL_REPO,assets.MODEL_REV,assets.MODEL_FILE),(assets.VOICE_REPO,assets.VOICE_REV,assets.VOICES['announcer'])]:
+        p=assets.cached(repo_name,rev,name);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b'x')
+    local=tmp_path/'pocket'/'voices';local.mkdir(parents=True)
+    (local/'formal.wav').write_bytes(b'x')
+    outside=tmp_path/'outside.wav';outside.write_bytes(b'x')
+    try:
+        (local/'escape.wav').symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc,'winerror',None)==1314:
+            pytest.skip('Windows tidak mengizinkan pembuatan symbolic link (1314); kasus ini belum diuji.')
+        raise
     assert assets.discover(tmp_path)[0]['voices']==['announcer','local:formal.wav']
     with pytest.raises(ValueError): assets.voice_path(tmp_path,'local:escape.wav')
 

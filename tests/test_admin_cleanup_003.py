@@ -88,7 +88,7 @@ class AdminCleanup003(unittest.TestCase):
                 'app.services.admin_service': fake_module('app.services.admin_service',
                     _authorize=auth, AdminValidationError=ValueError, _date=lambda x, _: x),
                 'app.services.admin_monitor_service': fake_module('app.services.admin_monitor_service',
-                    summarize_attendance=lambda rows, now: rows),
+                    summarize_attendance=lambda rows, now: rows, operational_day=lambda conn,now:now.date()),
             },
         )
         # No schedule_repo nor schedule_service stub exists: importing one will fail.

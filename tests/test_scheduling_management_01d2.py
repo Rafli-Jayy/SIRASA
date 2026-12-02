@@ -113,7 +113,7 @@ def test_create_shift(db):
 
 
 def test_create_shift_invalid(db):
-    with pytest.raises(SchedulingRuleError): m.create_shift(ADMIN,'Invalid',time(0),time(12),confirmed=True)
+    with pytest.raises(SchedulingRuleError): m.create_shift(ADMIN,'Invalid',time(0),'24:00',confirmed=True)
     assert not db['writes']
 
 
@@ -138,7 +138,19 @@ def test_invalid_patterns(db,kwargs):
 
 
 def test_legacy_shift_cannot_add(db):
+    db['shifts'][1].update(start_time=time(22),end_time=time(6))
     with pytest.raises(SchedulingRuleError): add(db,shift_id=3)
+    assert not db['writes']
+
+
+def test_rev006_normal_extended_shift_can_add(db):
+    assert len(add(db,shift_id=3))==2
+    assert db['writes']==['insert','insert']
+
+
+def test_rev006_create_midnight_boundary(db):
+    assert m.create_shift(ADMIN,'Malam',time(18),'24:00',confirmed=True)==4
+    assert db['writes']==['shift']
 
 
 def test_duplicate_input_rows(db):

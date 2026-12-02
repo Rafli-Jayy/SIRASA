@@ -99,8 +99,11 @@ def test_service_readonly_first_and_reuses_queue_rule(monkeypatch):
         assert session==SESSION
     monkeypatch.setattr(service.admin,'_authorize',authorize)
     monkeypatch.setattr(repo,'clock',lambda _:NOW)
+    monkeypatch.setattr(repo,'active_service_dates',lambda _,day:[])
     monkeypatch.setattr(repo,'attendance',lambda _,day: [row()] if day==NOW.date() else [])
-    monkeypatch.setattr(repo,'loket',lambda _,day:dict(streak=2,waiting=[dict(daily_number=9,category='REGULER',call_cycles=0),dict(daily_number=5,category='PRIORITAS',call_cycles=0)]))
+    monkeypatch.setattr(repo,'loket',lambda _,day:dict(counters=[],streak=2,waiting=[dict(daily_number=9,category='REGULER',call_cycles=0),dict(daily_number=5,category='PRIORITAS',call_cycles=0)]))
+    monkeypatch.setattr(repo,'recent_loket_results',lambda *_:[])
+    monkeypatch.setattr(service,'speaker_snapshot',lambda *_:{'fresh':False})
     d=service.snapshot(SESSION,'loket')
     assert [r['daily_number'] for r in d['upcoming']]==[9,5]
     assert d['attendance'][0]['on_duty']

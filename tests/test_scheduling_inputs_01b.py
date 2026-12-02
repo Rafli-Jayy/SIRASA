@@ -110,9 +110,12 @@ def test_shortage_blocked():
 
 def test_legacy_shift_not_silently_dropped():
     slot, = build(shifts=[dict(id=1, name='Harian', start_time=time(0), end_time=time(23, 59), is_active=True)]).slots
-    assert slot.state == 'TERBLOKIR'
+    assert slot.state == 'KEBUTUHAN'
     assert slot.window.start_time == time(0)
-    assert '07.00' in slot.blockers[0]
+    assert slot.window.end_time == time(23,59)
+    # A full 24-hour duty remains invalid, even though midnight is supported.
+    full, = build(shifts=[dict(id=1,name='Harian',start_time=time(0),end_time='24:00',is_active=True)]).slots
+    assert full.state == 'TERBLOKIR' and full.blockers
 
 
 @pytest.mark.parametrize('changes', [dict(shifts=[]), dict(locations=[]),
@@ -184,12 +187,14 @@ def test_service_uses_single_snapshot(monkeypatch):
                          ('shifts', data['shifts']), ('locations', data['locations']),
                          ('active_staff', data['staff']), ('unavailability', data['periods'])]:
         monkeypatch.setattr(repo, name, record(name, result))
+    monkeypatch.setattr(service.holiday_repo,'dates',record('holidays',()))
     result = service._read_week_on_connection(conn, ADMIN, MON)
     assert result.slots[0].state == 'KEBUTUHAN'
     assert calls[0] == ('begin_read_only', ())
     assert calls[1] == ('account_status', (1,))
     assert calls[2] == ('weekly_demands', (MON, SUN))
-    assert calls[-1] == ('unavailability', (datetime(2026, 11, 30), datetime(2026, 12, 7)))
+    assert calls[-2] == ('unavailability', (datetime(2026, 11, 30), datetime(2026, 12, 8)))
+    assert calls[-1] == ('holidays',(MON,SUN))
 
 
 class Cursor:
@@ -198,8 +203,11 @@ class Cursor:
         self.description = [SimpleNamespace(name='id')]
     def __enter__(self): return self
     def __exit__(self, *args): return False
-    def execute(self, sql, params=()): self.calls.append((' '.join(sql.split()), params))
-    def fetchall(self): return [(1,)]
+    def execute(self, sql, params=()):
+        self.calls.append((' '.join(sql.split()), params))
+        self.description = [SimpleNamespace(name='id')]
+        if 'end_time::text' in sql: self.description.append(SimpleNamespace(name='end_time'))
+    def fetchall(self): return [(1,'12:00:00')] if len(self.description)==2 else [(1,)]
     def fetchone(self): return ('ADMIN', True)
 
 

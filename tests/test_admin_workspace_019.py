@@ -28,7 +28,9 @@ def test_dashboard_no_false_attendance():
     s=PreviewService();p=dashboard_page(s.dashboard_overview(SESSION))
     assert p.metrics=={'LOKET':0,'POLI':0,'DOKTER':0}
     assert 'bukan kehadiran' in str(p.cards)
-    assert [k for k,_ in p.choices]==['users','facilities','schedules','logout']
+    assert [k for k,_ in p.choices]==['users','facilities','logout']
+    live=AdminController(SESSION,View(),s).dashboard()
+    assert [k for k,_ in live.choices]==['monitor','users','facilities','schedules','attendance','history','voice','rollover','logout']
 
 @pytest.mark.parametrize('kind,values', [
     ('users',dict(name='Petugas',username='test',role='LOKET',password='example-test12',confirm='example-test12')),
@@ -41,12 +43,14 @@ def test_dashboard_no_false_attendance():
 ])
 def test_create_all_existing_services(kind,values):
     s=PreviewService();n=len(s.rows[kind]);v=View((['LOKET'] if kind in ('weekly','daily') else [])+['back'],[values])
+    if kind in ('shifts','weekly','daily'):
+        with pytest.raises(AdminValidationError):
+            asyncio.run(AdminController(SESSION,v,s).create(kind))
+        assert len(s.rows[kind])==n and not v.pages and not v.fields
+        return
     asyncio.run(AdminController(SESSION,v,s).create(kind))
     assert len(s.rows[kind])==n+1
     assert v.pages[-1].success
-    if kind in ('weekly','daily'):
-        opts=v.fields[0][1][0].options
-        assert [x for x,_ in opts]==[None,2]
     if kind=='users': assert not values['password'] and 'password' not in s.rows['users'][-1]
 
 

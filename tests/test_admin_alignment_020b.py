@@ -44,11 +44,17 @@ def test_all_five_history_tables(kind):
 
 
 @pytest.mark.parametrize('kind',['users','clinics','rooms','counters','shifts','weekly','daily'])
-def test_seven_master_table_geometries(kind):
+def test_master_table_geometry_or_schedule_routing_boundary(kind):
     service=PreviewService()
-    if kind=='weekly':service.create_weekly_schedule(SESSION,2,1,1,'LOKET',1,'2026-11-20',None)
-    if kind=='daily':service.create_daily_assignment(SESSION,2,'2026-11-20',1,'LOKET',1)
-    view=View(['back']);asyncio.run(AdminController(SESSION,view,service).records(kind))
+    view=View(['back'])
+    controller=AdminController(SESSION,view,service)
+    if kind in ('shifts','weekly','daily'):
+        from app.services.admin_service import AdminValidationError
+        with pytest.raises(AdminValidationError):
+            asyncio.run(controller.records(kind))
+        assert not view.pages
+        return
+    asyncio.run(controller.records(kind))
     page=view.pages[0]
     for cols in (60,80,100,140):
         lines,_=render(page,cols)
@@ -95,7 +101,14 @@ def test_loket_next_alignment_and_pagination_after_cards():
     assert len(items)==3
     assert len(set(l.index('·') for l in items))==1
     assert next(i for i,l in enumerate(lines) if 'Halaman 1/1' in l)>next(i for i,l in enumerate(lines) if 'Loket 2' in l)
-    assert_grid(lines)
+    # The metric card has an inner divided band (not a divided outer border).
+    start=next(i for i,l in enumerate(lines) if '┬' in l)
+    end=next(i for i,l in enumerate(lines[start+1:],start+1) if '┴' in l)
+    target=positions(lines[start],'├┬┤')
+    assert len(target)==4
+    for line in lines[start+1:end]:
+        assert positions(line,'│')==target
+    assert positions(lines[end],'├┴┤')==target
 
 
 @pytest.mark.parametrize('cols',[38,60,81,100,140])

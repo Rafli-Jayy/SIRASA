@@ -39,7 +39,8 @@ def test_grid_equal_height_and_idle():
     lines,_=render(page,100)
     assert any('Loket 1' in l and 'Loket 2' in l for l in lines)
     assert any('└' in l and l.count('└')==2 for l in lines)
-    assert any('Belum ada pasien aktif' in l for l in lines)
+    assert any('BELUM SIAP' in l for l in lines)
+    assert 'Tidak ada penugasan pada shift' in '\n'.join(lines)
 
 def test_menu_number_alignment_and_safe_confirm_order():
     p=Page('Menu',choices=[('a','01  Kelola Loket'),('b','Kelola Ruang Pemeriksaan'),('back','Kembali')])

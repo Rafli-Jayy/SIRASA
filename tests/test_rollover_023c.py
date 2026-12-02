@@ -53,6 +53,8 @@ def env(monkeypatch):
     monkeypatch.setattr(s,'_authorize',Mock())
     monkeypatch.setattr(r,'today',lambda _:TODAY)
     monkeypatch.setattr(r,'lock_for_closure',Mock())
+    monkeypatch.setattr(s.shift_guard,'protected_dates',Mock(return_value=set()))
+    monkeypatch.setattr(s.shift_guard,'lock_schedule',Mock())
     rows=[item(),registration(ticket_id=2,daily_number=2),poli(ticket_id=3,daily_number=3,active_exam=True)]
     monkeypatch.setattr(r,'items',lambda *_:rows)
     monkeypatch.setattr(r,'audio',lambda *_:((10,'MENUNGGU'),(11,'DIPROSES')))
@@ -137,7 +139,7 @@ def test_lock_and_audio_only_waiting():
 
 def test_daily_streak_queries():
     cur=Mock();cur.fetchone.side_effect=[(1,),(1,0)];conn=Mock();conn.cursor.return_value=nullcontext(cur)
-    assert loket_repo.queue_control_for_update(conn)==(1,0)
+    assert loket_repo.queue_control_for_update(conn,DAY)==(1,0)
     assert 'FOR UPDATE' in cur.execute.call_args_list[0].args[0]
     assert "ce.call_type='AWAL'" in cur.execute.call_args_list[1].args[0]
     assert 'ELSE 0 END' in cur.execute.call_args_list[1].args[0]

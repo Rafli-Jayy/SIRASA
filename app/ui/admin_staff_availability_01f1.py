@@ -147,9 +147,11 @@ class StaffAvailabilityController:
                 details.append(f'Rekomendasi: {candidates[0].name} · {candidates[0].planned_minutes} menit terencana (termasuk pilihan sebelumnya)')
                 choices.append(('best','01  Gunakan rekomendasi pengganti'))
                 if len(candidates)>1:choices.append(('other','02  Pilih kandidat lainnya'))
-            else:
+            elif p.can_close:
                 details.append('Tidak ada kandidat; hanya slot ini dapat ditutup.')
                 choices.append(('close','01  Setujui penutupan slot ini'))
+            else:
+                details.append('Tidak ada tindakan yang memenuhi syarat. Kembali dan periksa ulang rencana.')
             action=await self.view.menu(Page('PERIKSA PENUGASAN',cards=[('DAMPAK IZIN',details)],choices=choices,breadcrumb=BREAD))
             if action=='best' and candidates:
                 selected.append(multi.Resolution(p.assignment_id,candidates[0].user_id))

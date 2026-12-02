@@ -1,5 +1,5 @@
 """FOCUS-008: perlindungan pilihan dan kontrak monitoring read-only."""
-from datetime import time
+from datetime import time, date
 from contextlib import nullcontext
 import pytest
 from workspace_fakes import ACTIVE as DUTY, SESSION, info, current, choices, View, service as fake_service
@@ -36,7 +36,7 @@ def test_monitoring_tidak_mengunci_atau_menulis(monkeypatch):
     duty = dict(assignment_id=4, counter_id=2, counter_code='LK01', counter_name='Loket 1',
                 shift_name='Pagi', start_time=time(8), end_time=time(12), in_shift=True,
                 attendance_id=9, checked_out_at=None, availability='AKTIF',
-                counter_active=True, shift_active=True, user_role='LOKET', user_active=True)
+                counter_active=True, shift_active=True, user_role='LOKET', user_active=True,work_date=date(2026,11,20))
     monkeypatch.setattr(service, 'load_settings', lambda: None)
     monkeypatch.setattr(service, 'open_connection', lambda _: nullcontext(object()))
     monkeypatch.setattr(repo, 'account_status', lambda *_: ('LOKET', True))
@@ -59,10 +59,10 @@ def test_monitoring_tidak_mengunci_atau_menulis(monkeypatch):
 def test_sql_monitoring_select_saja():
     from test_loket_repo import FakeConnection
     c = FakeConnection([(12, 13, 2)])
-    assert repo.monitoring_totals(c) == {'total_issued': 12, 'last_number': 13, 'suspended': 2}
+    assert repo.monitoring_totals(c,date(2026,11,20)) == {'total_issued': 12, 'last_number': 13, 'suspended': 2}
     sql = c.cur.queries[0][0]
     assert sql.lstrip().startswith('SELECT') and 'FOR UPDATE' not in sql
-    assert 'Asia/Jakarta' in sql and 'DITANGGUHKAN' in sql
+    assert 't.service_date=%s' in sql and 'DITANGGUHKAN' in sql
     c = FakeConnection([])
     repo.read_duty(c, 7, 4)
     sql, args = c.cur.queries[0]

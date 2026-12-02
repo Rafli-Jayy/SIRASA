@@ -38,9 +38,9 @@ def test_project_matches_call_policy(monkeypatch,streak,expected):
     assert rows==original
     # Compare real selection helper, with an in-memory repo ordered by queue_order.
     pending=list(rows)
-    monkeypatch.setattr(repo,'next_waiting',lambda conn,ident,cat:next((r for r in pending if r['category']==cat),None))
+    monkeypatch.setattr(repo,'next_waiting',lambda conn,ident,cat,day:next((r for r in pending if r['category']==cat),None))
     for predicted in preview:
-        chosen=service._pilih_nomor_menunggu(None,1,streak)
+        chosen=service._pilih_nomor_menunggu(None,1,streak,date(2026,11,20))
         assert chosen==predicted
         pending.remove(chosen)
         streak=service._hitung_jatah_prioritas(chosen,streak)
@@ -64,12 +64,12 @@ def test_readonly_snapshot_and_sql():
         def __init__(self):
             super().__init__([])
             self.cur.fetchone=lambda: (1,1)
-    conn=C(); assert repo.waiting_preview(conn)==(1,[])
+    conn=C(); assert repo.waiting_preview(conn,date(2026,11,20))==(1,[])
     assert len(conn.cur.queries)==3
     for sql,args in conn.cur.queries[1:]:
         assert 'ORDER BY qe.queue_order,qe.id LIMIT %s' in sql
-        assert 'FOR UPDATE' not in sql and 'Asia/Jakarta' in sql
-        assert args in ((1,'REGULER',3),(1,'PRIORITAS',3))
+        assert 'FOR UPDATE' not in sql and 't.service_date=%s' in sql
+        assert args in ((1,'REGULER',date(2026,11,20),3),(1,'PRIORITAS',date(2026,11,20),3))
     conn=FakeConnection([(4,1,2)])
     assert repo.attendance_totals(conn,9)==dict(success=4,active=1,failed=2)
     assert conn.cur.queries[0][1]==(9,)
@@ -81,7 +81,7 @@ def mock_reads(monkeypatch):
     monkeypatch.setattr(service,'open_connection',lambda _:nullcontext(object()))
     monkeypatch.setattr(repo,'readonly_snapshot',lambda *_:None)
     monkeypatch.setattr(repo,'account_status',lambda *_:('LOKET',True))
-    data=dict(vars(ACTIVE),user_active=True,user_role='LOKET',checked_out_at=None)
+    data=dict(vars(ACTIVE),user_active=True,user_role='LOKET',checked_out_at=None,work_date=date(2026,11,20))
     monkeypatch.setattr(repo,'read_duty',lambda *_:data)
     monkeypatch.setattr(repo,'queue_summary',lambda *_:dict(REGULER=3,PRIORITAS=3))
     monkeypatch.setattr(repo,'current_entry',lambda *_:current(number=9))

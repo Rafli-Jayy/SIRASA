@@ -19,6 +19,31 @@ def patient_card(row, text=''):
     return card_lines('PASIEN AKTIF DI RUANG INI',[line(f"{row['daily_number']:03d}",'number'),line(row['category'],'title'),line(row['full_name']),line(f"ID simulasi: {row['simulated_nik']}"),line(row['room_name'] or 'Ruang pemeriksaan'),line(text,'success')] if text else [line(f"{row['daily_number']:03d}",'number'),line(row['category'],'title'),line(row['room_name'] or 'Ruang pemeriksaan')])
 
 
+def _seconds_text(seconds):
+    if seconds is None:
+        return '—'
+    seconds = max(0, int(seconds))
+    return f'{seconds//3600:02d}:{seconds//60%60:02d}:{seconds%60:02d}'
+
+
+def _exam_progress(data, patient):
+    """Display the existing snapshot of this attendance's examination."""
+    d = data['duty']
+    if (d['attendance_id'] is None or d['checked_out_at'] is not None
+            or patient['examination_id'] is None or patient['examiner_id'] != d['attendance_id']
+            or patient['status'] != 'DILAYANI'):
+        return []
+    started = patient.get('started_at')
+    elapsed = (d['now'] - started).total_seconds() if started is not None else None
+    progress = (data.get('doctor_metrics') or {}).get('progress')
+    lines = [line('Durasi: ' + _seconds_text(elapsed), 'muted')]
+    if progress is None:
+        lines.append(line('Progres draft belum tersedia', 'muted'))
+    else:
+        lines.append(line(f"Tahap {progress['resume_step']:02d}/06 · {progress['saved_mask'].bit_count()}/5 bagian tersimpan", 'muted'))
+    return lines
+
+
 def dashboard(data,notice=''):
     d=data['duty'];rows=data['patients'];choices=[];lines=summary(data)
     if d['attendance_id'] is None and data['state'] in ('PREP','OPEN'):choices.append(Choice('Check-in','checkin'))
@@ -26,7 +51,8 @@ def dashboard(data,notice=''):
         choices.append(Choice('Nyatakan siap melayani','ready'))
     if len(rows)==1:
         p=rows[0];state='Sedang diperiksa' if p['examination_id'] is not None else 'Pasien diterima' if p['accepted'] else 'Menunggu penerimaan' if p['status']=='DILAYANI' else 'Dialokasikan · menunggu Poli'
-        lines+=patient_card(p,state if p['status']=='DILAYANI' else '')
+        card = patient_card(p,state if p['status']=='DILAYANI' else '')
+        lines += card[:-1] + _exam_progress(data, p) + card[-1:]
         if p['status']=='DILAYANI':
             if p['examination_id'] and p['examiner_id']==d['attendance_id'] and d['checked_out_at'] is None:
                 choices.append(Choice('01  Lanjutkan pemeriksaan',('patient',p['queue_id'])))
@@ -35,6 +61,12 @@ def dashboard(data,notice=''):
         else:lines.append(line(state,'muted'))
     elif not rows:lines+=card_lines('PASIEN AKTIF DI RUANG INI',[line('— — —','number'),line('Menunggu alokasi Poli','muted')])
     else:lines.append(line('Lebih dari satu klaim pasien. Hubungi Admin.','warning'))
+    metrics = data.get('doctor_metrics') or {}
+    completed = metrics.get('completed')
+    lines += metric_lines('STATISTIK PENUGASAN INI', [
+        line(f"Selesai: {completed if completed is not None else '—'}", 'number'),
+        line('Rata-rata: ' + _seconds_text(metrics.get('average_seconds')), 'number'),
+    ])
     choices += [Choice('02  Riwayat pemeriksaan saya','history'),Choice('03  Shift & Penugasan','shift'),BACK,LOGOUT]
     ctx=(d['assignment_id'],data['state'],d['availability'],tuple((r['queue_id'],r['status'],r['accepted'],r['examination_id']) for r in rows))
     return Page('Dashboard Dokter',lines,choices,ctx,data,notice)

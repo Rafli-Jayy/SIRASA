@@ -89,9 +89,9 @@ def test_call_failure_does_not_animate(monkeypatch):
 
 def test_ticket_success_only_after_service(monkeypatch):
     state = service(monkeypatch)
-    view = View(['REGULER', 'yes', 'back']); view.run('tickets', ACTIVE)
+    view = View(['REGULER', 3, 'yes', 'back']); view.run('tickets', ACTIVE)
     assert state['issued'] == 1
-    assert [p.motion for p in view.pages] == ['', '', 'success']
+    assert [p.motion for p in view.pages] == ['', '', '', 'success']
 
 
 def test_checkin_noop_not_success(monkeypatch):

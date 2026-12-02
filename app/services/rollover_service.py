@@ -28,6 +28,26 @@ def classify(r):
     return PROTECTED
 
 
+def recovery_candidate(row):
+    """Hanya alokasi Poli lama yang utuh dan belum pernah diterima Dokter.
+
+    Bukti yang hilang atau tidak pasti selalu berarti terlindungi. Kandidat
+    tidak masuk bulk closure, bahkan jika pengguna menyetujui penutupan aman.
+    """
+    return (classify(row) == PROTECTED
+            and row.get('final_status') == 'AKTIF'
+            and row.get('loket_status') == 'SELESAI'
+            and row.get('service_result') == 'BERHASIL'
+            and row.get('poli_status') == 'DILAYANI'
+            and row.get('visit_status') == 'DIPANGGIL_POLI'
+            and all(row.get(k) is not None for k in (
+                'ticket_id', 'loket_id', 'poli_id', 'service_id', 'visit_id', 'claimed_room_id'))
+            and all(row.get(k) is True for k in ('service_matches', 'visit_matches', 'recovery_context_ok'))
+            and all(row.get(k) is False for k in (
+                'active_exam', 'has_exam', 'active_transfer', 'has_transfer',
+                'doctor_accepted', 'doctor_accept_logged')))
+
+
 @dataclass(frozen=True)
 class Plan:
     day: date
@@ -40,6 +60,11 @@ class Plan:
     def registrations(self): return tuple(r for r in self.rows if classify(r)==REGISTRATION)
     @property
     def protected(self): return tuple(r for r in self.rows if classify(r)==PROTECTED)
+    @property
+    def recoverable(self):
+        # Konservatif: TTS belum selesai pada tanggal ini memblokir recovery.
+        return tuple(r for r in self.rows if recovery_candidate(r)) if not self.audio else ()
+
     @property
     def pending(self): return tuple(i for i,state in self.audio if state=='MENUNGGU')
 
@@ -118,6 +143,42 @@ def close(session, expected, registration_number=None):
     except PsycopgError as exc:
         if getattr(exc,'sqlstate',None)=='55P03':
             raise AdminValidationError('Ada transaksi pelayanan/worker aktif. Tidak ada perubahan; coba ulang preview.') from exc
+        raise
+
+
+def recover(session, expected, number, reason):
+    """Pembatalan satu kandidat yang secara eksplisit ditinjau Admin."""
+    require_role(session, 'ADMIN')
+    if not isinstance(expected, Plan) or type(number) is not int or number <= 0:
+        raise AdminValidationError('Preview dan nomor tiket wajib valid.')
+    if not isinstance(reason, str) or not 10 <= len(reason.strip()) <= 200 or not reason.isprintable():
+        raise AdminValidationError('Alasan wajib 10–200 karakter cetak, tanpa data pasien.')
+    reason = reason.strip()
+    try:
+        with open_connection(load_settings()) as conn:
+            _authorize(conn, session)
+            shift_guard.lock_schedule(conn)
+            repo.lock_for_closure(conn)
+            repo.lock_recovery(conn)
+            day = _day(expected.day, repo.today(conn))
+            _ensure_shift_ended(conn, day)
+            current = _plan(conn, day)
+            if current != expected:
+                raise AdminValidationError('Data berubah sejak preview. Tinjau ulang.')
+            matches = [r for r in current.recoverable if r['daily_number'] == number]
+            if len(matches) != 1:
+                raise AdminValidationError('Tiket tidak memenuhi syarat pemulihan; tetap terlindungi.')
+            row = matches[0]
+            repo.close_item(conn, row)
+            admin_repo.log_action(conn, session.user_id, 'DAILY_ROLLOVER_RECOVERY',
+                                  'tickets', row['ticket_id'],
+                                  f'{day} · nomor {number:03d} · pembatalan sebelum pemeriksaan; alasan: {reason}')
+            with conn.cursor() as cur:
+                cur.execute('SET CONSTRAINTS ALL IMMEDIATE')
+            return number
+    except PsycopgError as exc:
+        if getattr(exc, 'sqlstate', None) == '55P03':
+            raise AdminValidationError('Transaksi lain aktif. Tidak ada perubahan; tinjau ulang.') from exc
         raise
 
 

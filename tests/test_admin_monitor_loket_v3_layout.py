@@ -83,7 +83,7 @@ def test_tts_processing_does_not_claim_playing():
     rows=make_card('Loket 1',p.cards[2][1],49,kind='status',voice_wave='▂▄▆█▆▄▂')
     txt=visible(rows)
     assert 'MENYIAPKAN AUDIO' in txt
-    assert '◐' in txt
+    assert '░▒▓█▓▒░' in txt
     assert '▂▄▆█▆▄▂' not in txt
 
 

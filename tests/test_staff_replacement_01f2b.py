@@ -18,8 +18,11 @@ def multi_db(db,monkeypatch):
     db['rows']={68:deepcopy(db['old']),69:dict(db['old'],id=69,work_date=DAY+timedelta(days=1),room_id=4),70:dict(db['old'],id=70,work_date=DAY+timedelta(days=2))}
     db['slots']=[db['slot'],replace(db['slot'],day=DAY+timedelta(days=1),location_id=4,window=replace(db['slot'].window,work_date=DAY+timedelta(days=1))),replace(db['slot'],day=DAY+timedelta(days=2),window=replace(db['slot'].window,work_date=DAY+timedelta(days=2)))]
     db['affected']=[70,68,69];db['qualified'][4]={10}
+    # Separate persisted snapshots for each date, not derived from the mutable duty rows.
+    db['stored']=[dict(work_date=DAY+timedelta(days=i),shift_id=1,start_time=time(7),end_time=time(12)) for i in range(3)]
     monkeypatch.setattr(s.repo,'duty',lambda c,i:deepcopy(db['rows'].get(i)))
-    def snapshot(c,session,day):
+    def snapshot(c,session,day,*,window_overrides):
+        assert window_overrides[(day,1)]==next(x.window for x in db['slots'] if x.day==day and x.shift_id==1)
         begin,end=week_bounds(day)
         return WeekInputs(begin,end,tuple(x for x in db['slots'] if begin<=x.day<=end),3,0,0)
     monkeypatch.setattr(s,'_load_week_snapshot',snapshot)
@@ -141,3 +144,10 @@ def test_ui_save(ui,multi_db):
             action=next(flow);assert action in dict(page.choices);return action
     async def message(*a,**k):messages.append(a)
     c=ui.StaffAvailabilityController(SimpleNamespace(session=ADMIN,view=View(),message=message));asyncio.run(c.replace(p.leave,'Uji multi izin'));assert messages[0][0]=='IZIN MULTI TERSIMPAN';assert ('replacement',70,12) in multi_db['writes']
+
+
+def test_missing_snapshot_of_second_day_blocks_multi(multi_db):
+    multi_db['stored']=[r for r in multi_db['stored'] if r['work_date']!=DAY+timedelta(days=1)]
+    with pytest.raises(s.leave.AvailabilityError,match='Snapshot jam'):
+        preview()
+    assert not multi_db['writes']

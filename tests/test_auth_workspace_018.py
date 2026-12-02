@@ -129,15 +129,16 @@ def test_logout_kembali_ke_login_tanpa_opening_ulang(monkeypatch):
     assert opened==[True,False,False] and routed==[(SESSION,{'show_opening':False})]*2
 
 
-@pytest.mark.parametrize('role', ['ADMIN','LOKET','POLI'])
+@pytest.mark.parametrize('role', ['ADMIN','LOKET','POLI','DOKTER'])
 def test_router_role_tetap_sesuai_sesi(monkeypatch,role):
     from importlib import import_module
-    module = import_module('app.ui.menu_'+role.lower())
+    target = 'clinical' if role in ('POLI','DOKTER') else role.lower()
+    module = import_module('app.ui.menu_'+target)
     called=[]
-    monkeypatch.setattr(module,'run_'+role.lower()+'_dashboard',lambda s,**kw:called.append((s,kw)))
+    monkeypatch.setattr(module,'run_'+target+'_dashboard',lambda s,**kw:called.append((s,kw)))
     s=UserSession(9,'demo','Simulasi',role)
     menu_dashboard.run_dashboard(s,show_opening=False)
-    assert called==[(s,{'show_opening':False} if role=='LOKET' else {})]
+    assert called==[(s,{'show_opening':False} if role!='ADMIN' else {})]
 
 
 def test_controller_pakai_service_dan_error_generik(monkeypatch):

@@ -353,6 +353,11 @@ def rollover_close(session, plan, registration_number=None):
     return rollover_service.close(session, plan, registration_number)
 
 
+def rollover_recover(session, plan, number, reason):
+    from . import rollover_service
+    return rollover_service.recover(session, plan, number, reason)
+
+
 def rollover_history(session):
     from . import rollover_service
     return rollover_service.history(session)

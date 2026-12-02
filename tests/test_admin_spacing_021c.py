@@ -7,7 +7,7 @@ from app.ui.admin_controller import AdminController
 from app.ui.admin_preview import PreviewService
 from test_admin_workspace_019 import SESSION
 from test_loket_workspace_009 import ScreenOutput, snapshot
-from test_admin_compact_021b import CHOICES, TITLES
+from test_admin_compact_021b import CHOICES, TITLES, runtime_page
 
 
 @pytest.mark.parametrize('kind', ['history', 'schedules'])
@@ -17,7 +17,7 @@ def test_pinned_menu_follows_content(kind,height,width):
     ready=Event(); moved=Event(); turned=Event(); results=[]; errors=[]; frames={}
     with create_pipe_input() as pipe:
         v=AdminWorkspace('Admin',input=pipe,output=out,motion_enabled=False)
-        page=AdminController(SESSION,v,PreviewService()).context_page(kind,TITLES[kind],CHOICES[kind])
+        page=runtime_page(kind)
         def after(_):
             if v.mode!='menu':return
             frame=snapshot(v,out.size).splitlines()
@@ -45,9 +45,9 @@ def test_pinned_menu_follows_content(kind,height,width):
         t=Thread(target=send,daemon=True);t.start();v.run(go);t.join(5)
     assert not errors,errors
     def menu_y(frame):
-        return next(i for i,line in enumerate(frame) if '01' in line and CHOICES[kind][0][1] in line)
+        return next(i for i,line in enumerate(frame) if '01' in line and CHOICES[kind][0][1].removeprefix('01  ') in line)
     first=frames['first']; y=menu_y(first)
-    assert y==4+frames['height'], '\n'.join(first)
+    assert y==4+frames['height']+int(page.schedule_compact), '\n'.join(first)
     assert menu_y(frames['moved'])==y
     if 'turned' in frames:assert menu_y(frames['turned'])==y
     assert 'PgUp/PgDn' in first[-1]

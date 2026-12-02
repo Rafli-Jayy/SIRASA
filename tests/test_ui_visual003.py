@@ -22,7 +22,7 @@ def test_visual_metrics_menjadi_kartu_dan_bisa_tampil_dalam_terminal_80():
         ('DOKTER TERJADWAL', 0, 'penugasan', 'magenta'),
     ], lebar=80))
     shown = out.getvalue()
-    assert '╭' in shown and '╰' in shown
+    assert any(top in shown and bottom in shown for top, bottom in [('╭','╰'),('┌','└')])
     assert 'LOKET TERJADWAL' in shown and 'POLI TERJADWAL' in shown
     assert 'DOKTER TERJADWAL' in shown
     assert all(len(line) <= 80 for line in shown.splitlines())

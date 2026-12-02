@@ -11,14 +11,21 @@ from app.ui.admin_preview import PreviewService
 from app.ui.admin_workspace import AdminWorkspace, Page
 from app.ui.admin_components import compact_metric_card, calendar_card
 from app.ui.admin_monitor import HISTORY_LABELS, MonitoringController
-from app.ui.admin_schedule import ScheduleController
+from app.ui.admin_scheduling_01d2 import SchedulingController
 from test_admin_workspace_019 import SESSION, View
 from test_loket_workspace_009 import ScreenOutput, snapshot
 
-CHOICES={
- 'history':[*HISTORY_LABELS.items(),('back','Kembali')],
- 'schedules':[(k,v) for k,v in [('shifts','Kelola Shift Pelayanan'),('weekly','Kelola Jadwal Mingguan'),('daily','Kelola Penugasan Harian'),('generate','Generate Penugasan'),('sessions','Sesi Pelayanan Poli'),('back','Kembali')]]}
-TITLES={'history':'RIWAYAT & AKTIVITAS SISTEM','schedules':'JADWAL & PENUGASAN'}
+# Use the actual scheduling controller instead of the removed legacy group.
+def runtime_page(kind, service=None):
+    service = service or PreviewService()
+    if kind == 'history':
+        return AdminController(SESSION,View(),service).context_page(kind,'RIWAYAT & AKTIVITAS SISTEM',[*HISTORY_LABELS.items(),('back','Kembali')])
+    view=View(['back'])
+    asyncio.run(SchedulingController(AdminController(SESSION,view,service)).choose())
+    return view.pages[0]
+
+CHOICES={kind:runtime_page(kind).choices for kind in ('history','schedules')}
+TITLES={kind:runtime_page(kind).title for kind in CHOICES}
 
 def text(rows):return '\n'.join(''.join(t for _,t in r) for r in rows)
 
@@ -28,12 +35,13 @@ def test_pinned_pages_fit_and_menu_remains(kind,height,width):
     s=PreviewService();before=deepcopy(s.rows)
     with create_pipe_input() as pipe:
         v=AdminWorkspace('Admin',input=pipe,output=ScreenOutput(height,width),motion_enabled=False)
-        v.page=AdminController(SESSION,v,s).context_page(kind,TITLES[kind],CHOICES[kind]);v.mode='menu'
+        v.page=runtime_page(kind,s);v.mode='menu'
         pages=v._dashboard_pages(); budget=height-5-v._menu_height().preferred
         assert all(len(p)+(len(pages)>1)<=budget for p in pages)
         assert all(sum(get_cwidth(t) for _,t in r)<=width for p in pages for r in p)
         menu1=''.join(t for _,t in v._menu_text()); assert 'Kembali' in menu1
-        assert v._cursor_position().y==0
+        menu_lines=menu1.splitlines()
+        assert "❯" in menu_lines[v._cursor_position().y]
         v.index=len(v.page.choices)-1
         menu2=''.join(t for _,t in v._menu_text()); assert 'Kembali' in menu2
         assert '❯' in menu2 and len(menu2.splitlines())==len(menu1.splitlines())
@@ -43,7 +51,7 @@ def test_pinned_pages_fit_and_menu_remains(kind,height,width):
             flat=text(p)
             assert flat.count('┌')==flat.count('└')
             assert flat.count('┐')==flat.count('┘')
-        if kind=='schedules':assert 'KESIAPAN RENCANA 7 HARI' in '\n'.join(map(text,pages))
+        if kind=='schedules':assert 'PILIH PEKERJAAN' in '\n'.join(map(text,pages))
 
 @pytest.mark.parametrize('width',[36,58,76,98])
 def test_compact_geometries(width):
@@ -59,7 +67,7 @@ def test_real_keyboard_pinned(kind):
     out=ScreenOutput(24,80); first=Event();last=Event();turned=Event();result=[];errors=[];frames=[]
     with create_pipe_input() as pipe:
         v=AdminWorkspace('Admin',input=pipe,output=out,motion_enabled=False)
-        page=AdminController(SESSION,v,PreviewService()).context_page(kind,TITLES[kind],CHOICES[kind])
+        page=runtime_page(kind)
         def after(_):
             f=snapshot(v,out.size);frames.append(f)
             if v.mode=='menu' and 'Kembali' in f:

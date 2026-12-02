@@ -19,13 +19,23 @@ def source_ready():
 
 
 def database_ready(conn):
+    """REV006: verify the active four-argument issuance chain, not the retired stub.
+
+    Catalog checks remain a fail-closed compatibility heuristic, not proof
+    that other clients or database transactions have been tested.
+    """
     with conn.cursor() as cur:
         cur.execute("""SELECT to_regprocedure('sirasa.effective_shift_window_004b3(date,bigint)') IS NOT NULL
             AND COALESCE(obj_description(to_regprocedure('sirasa.guard_daily_shift_01g2a()'), 'pg_proc'), '') = 'SIRASA daily time edit 001'
             AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sirasa.available_clinic_slots(bigint)')
-                AND position('effective_shift_window_004b3' IN prosrc)>0)
-            AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sirasa.issue_counter_ticket(character varying,bigint,bigint)')
-                AND position('effective_shift_window_004b3' IN prosrc)>0)""")
+                AND position('sirasa.capacity_quote_rev006(' IN prosrc)>0)
+            AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sirasa.issue_counter_ticket(character varying,bigint,bigint,bigint)')
+                AND position('sirasa.capacity_loket_context_rev006(' IN prosrc)>0
+                AND position('sirasa.capacity_quote_rev006(' IN prosrc)>0)
+            AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sirasa.capacity_loket_context_rev006(bigint,bigint)')
+                AND position('sirasa.effective_shift_window_004b3(' IN prosrc)>0)
+            AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sirasa.capacity_quote_rev006(date,bigint,bigint,bigint,timestamp with time zone)')
+                AND position('sirasa.effective_shift_window_004b3(' IN prosrc)>0)""")
         return bool(cur.fetchone()[0])
 
 

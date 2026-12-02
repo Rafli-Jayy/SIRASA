@@ -207,9 +207,10 @@ CREATE FUNCTION sirasa.capacity_quote_rev006(p_day date, p_shift bigint, p_clini
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'sirasa'
     AS $$
-DECLARE w record; c record; n timestamptz; total_min numeric; remain_min numeric;
- lp int; la int; pp int; pa int; dp int; da int;
- l_used int; l_pending int; p_used int; p_pending int; d_used int; d_pending int;
+DECLARE w record; c record; n timestamptz; remain_min numeric;
+ la int; pa int; da int; active_exam_credit int;
+ l_active int; p_active int; d_active int;
+ l_pending int; p_pending int; d_pending int;
  exam_min int; buffer_min int;
 BEGIN
  loket_free:=0; poli_free:=0; doctor_free:=0; free_slots:=0; reason:='Jadwal atau Poli tidak tersedia';
@@ -231,59 +232,87 @@ BEGIN
        AND (r.ticket_id IS NULL OR s.service_date IS DISTINCT FROM p_day OR s.shift_id IS DISTINCT FROM p_shift)) THEN
    reason:='Masih ada tiket tanpa reservasi atau dari shift sebelumnya'; RETURN NEXT; RETURN;
  END IF;
- SELECT coalesce(s.estimated_exam_minutes,c.estimated_exam_minutes),coalesce(s.buffer_minutes,c.buffer_minutes)
-   INTO exam_min,buffer_min FROM (SELECT 1) q LEFT JOIN sirasa.clinic_sessions s
-     ON s.clinic_id=p_clinic AND s.service_date=p_day AND s.shift_id=p_shift;
- total_min:=extract(epoch from (w.ends_at-w.starts_at))/60;
+ -- HC002: current clinic policy for NEW quota; immutable reserved-session snapshots remain intact.
+ exam_min:=c.estimated_exam_minutes; buffer_min:=c.buffer_minutes;
  remain_min:=greatest(0,extract(epoch from (w.ends_at-n))/60);
- WITH staff AS (
-  SELECT d.duty_type, d.user_id,
-    bool_or(a.id IS NOT NULL AND a.checked_out_at IS NULL AND a.checked_in_at<=n AND
-       CASE WHEN d.duty_type='DOKTER' THEN sirasa.clinical_availability_rev006(a.id,a.availability,d.duty_type,n)='SIAP' ELSE sirasa.clinical_availability_rev006(a.id,a.availability,d.duty_type,n)='AKTIF' END) AS actual
+ WITH staff_raw AS (
+  SELECT d.duty_type, d.user_id, a.id AS attendance_id,
+    (a.id IS NOT NULL AND a.checked_out_at IS NULL AND a.checked_in_at<=n AND
+      (CASE WHEN d.duty_type='DOKTER' THEN sirasa.clinical_availability_rev006(a.id,a.availability,d.duty_type,n)='SIAP'
+        ELSE sirasa.clinical_availability_rev006(a.id,a.availability,d.duty_type,n)='AKTIF' END
+       OR (a.availability='ISTIRAHAT' AND latest.event_kind='REST' AND latest.rest_until>n AND latest.rest_until<w.ends_at))) AS actual,
+    CASE WHEN rest.rest_until IS NULL THEN 15::numeric
+         ELSE greatest(0,extract(epoch from (rest.rest_until-n))/60) END AS rest_left,
+    coalesce(exam.work_minutes,0::numeric) AS exam_work, coalesce(exam.active_count,0)::int AS active_count
   FROM sirasa.duty_assignments d JOIN sirasa.users u ON u.id=d.user_id AND u.is_active AND u.role=d.duty_type
   LEFT JOIN sirasa.counters co ON co.id=d.counter_id AND co.is_active
   LEFT JOIN sirasa.rooms ro ON ro.id=d.room_id AND ro.is_active AND ro.clinic_id=p_clinic
   LEFT JOIN sirasa.attendances a ON a.assignment_id=d.id
+  LEFT JOIN LATERAL (SELECT h.event_kind,h.rest_until FROM sirasa.staff_readiness_history h
+     WHERE h.attendance_id=a.id AND h.event_kind IN ('STATE','REST') AND h.observed_at<=n
+     ORDER BY h.event_no DESC LIMIT 1) latest ON true
+  LEFT JOIN LATERAL (SELECT h.rest_until FROM sirasa.staff_readiness_history h
+     WHERE h.attendance_id=a.id AND h.event_kind='REST' AND h.observed_at<=n LIMIT 1) rest ON true
+  LEFT JOIN LATERAL (
+    SELECT count(*) AS active_count,
+      sum(CASE WHEN n-e.started_at>=make_interval(mins=>exam_min) THEN exam_min::numeric
+          ELSE greatest(1::numeric,exam_min-greatest(0,extract(epoch FROM (n-e.started_at))/60)) END) AS work_minutes
+    FROM sirasa.examinations e JOIN sirasa.visits v ON v.id=e.visit_id
+    JOIN sirasa.tickets t ON t.id=v.ticket_id
+    JOIN sirasa.ticket_capacity_reservations r ON r.ticket_id=t.id
+    JOIN sirasa.clinic_sessions s ON s.id=r.clinic_session_id
+    WHERE d.duty_type='DOKTER' AND e.doctor_attendance_id=a.id AND e.ended_at IS NULL
+      AND e.started_at<=n AND s.service_date=p_day AND s.shift_id=p_shift AND s.clinic_id=p_clinic
+      AND t.id IS DISTINCT FROM p_exclude AND (t.final_status='AKTIF' OR v.ended_at IS NULL)
+  ) exam ON true
   WHERE d.work_date=p_day AND d.shift_id=p_shift AND d.status='TERJADWAL' AND sirasa.operational_clear_rev006(d.id,n)
     AND (d.duty_type='LOKET' AND co.id IS NOT NULL OR d.duty_type='POLI' AND d.clinic_id=p_clinic
        OR d.duty_type='DOKTER' AND ro.id IS NOT NULL AND EXISTS(SELECT 1 FROM sirasa.doctor_clinic_eligibility e
          WHERE e.doctor_user_id=d.user_id AND e.clinic_id=p_clinic AND e.is_active))
     AND NOT EXISTS(SELECT 1 FROM sirasa.staff_unavailability x WHERE x.staff_user_id=d.user_id AND x.revoked_at IS NULL
        AND x.starts_at < (w.ends_at AT TIME ZONE 'Asia/Jakarta') AND x.ends_at > (n AT TIME ZONE 'Asia/Jakarta'))
-  GROUP BY d.duty_type,d.user_id
- ) SELECT count(*) FILTER(WHERE duty_type='LOKET'), count(*) FILTER(WHERE duty_type='LOKET' AND actual),
-          count(*) FILTER(WHERE duty_type='POLI'), count(*) FILTER(WHERE duty_type='POLI' AND actual),
-          count(*) FILTER(WHERE duty_type='DOKTER'),count(*) FILTER(WHERE duty_type='DOKTER' AND actual)
-   INTO lp,la,pp,pa,dp,da FROM staff;
- -- Count each ticket once. Visits consume Loket planned quota even after final closure.
+ ), staff AS (
+  -- One user contributes once; active exam minutes are already deducted from that doctor.
+  SELECT duty_type,user_id,bool_or(actual) AS eligible,
+    CASE WHEN bool_or(actual) THEN sirasa.capacity_units_rev006(
+       greatest(0,remain_min-(max(rest_left) FILTER(WHERE actual))-(sum(exam_work) FILTER(WHERE actual))),
+       CASE WHEN duty_type='DOKTER' THEN buffer_min ELSE 0 END,
+       CASE duty_type WHEN 'LOKET' THEN 3 WHEN 'POLI' THEN 2 ELSE exam_min END) ELSE 0 END AS units,
+    coalesce(sum(active_count) FILTER(WHERE actual),0) AS active_count
+  FROM staff_raw GROUP BY duty_type,user_id
+ ) SELECT count(*) FILTER(WHERE duty_type='LOKET' AND eligible),coalesce(sum(units) FILTER(WHERE duty_type='LOKET'),0),
+          count(*) FILTER(WHERE duty_type='POLI' AND eligible),coalesce(sum(units) FILTER(WHERE duty_type='POLI'),0),
+          count(*) FILTER(WHERE duty_type='DOKTER' AND eligible),coalesce(sum(units) FILTER(WHERE duty_type='DOKTER'),0),
+          coalesce(sum(active_count) FILTER(WHERE duty_type='DOKTER'),0)
+   INTO l_active,la,p_active,pa,d_active,da,active_exam_credit FROM staff;
+ -- Reservations remain immutable. Completed visits do not consume future capacity.
  WITH obligations AS (
-   SELECT t.id,t.final_status,s.clinic_id,v.id AS visit_id,v.status AS vs,v.ended_at,
-      EXISTS(SELECT 1 FROM sirasa.examinations e WHERE e.visit_id=v.id) AS examined
+   SELECT t.id,t.final_status,s.clinic_id,v.id AS visit_id,v.status AS vs,v.ended_at
    FROM sirasa.ticket_capacity_reservations r JOIN sirasa.tickets t ON t.id=r.ticket_id
    JOIN sirasa.clinic_sessions s ON s.id=r.clinic_session_id
    LEFT JOIN sirasa.visits v ON v.ticket_id=t.id
    WHERE s.service_date=p_day AND s.shift_id=p_shift AND t.id IS DISTINCT FROM p_exclude
+   UNION ALL
+   SELECT t.id,t.final_status,s.clinic_id,v.id,v.status,v.ended_at
+   FROM sirasa.visits v JOIN sirasa.tickets t ON t.id=v.ticket_id
+   JOIN sirasa.clinic_sessions s ON s.id=v.clinic_session_id
+   WHERE s.service_date=p_day AND s.shift_id=p_shift AND t.id IS DISTINCT FROM p_exclude
+     AND NOT EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations r WHERE r.ticket_id=t.id)
  ) SELECT
-   count(*) FILTER(WHERE visit_id IS NOT NULL OR final_status='AKTIF'),
    count(*) FILTER(WHERE visit_id IS NULL AND final_status='AKTIF'),
-   count(*) FILTER(WHERE clinic_id=p_clinic AND (final_status='AKTIF' OR (visit_id IS NOT NULL AND ended_at IS NULL) OR vs='SELESAI' OR examined)),
    count(*) FILTER(WHERE clinic_id=p_clinic AND ((visit_id IS NULL AND final_status='AKTIF') OR (ended_at IS NULL AND vs IN ('MENUNGGU_POLI','DIPANGGIL_POLI','MENUNGGU_PENGALIHAN')))),
-   count(*) FILTER(WHERE clinic_id=p_clinic AND (final_status='AKTIF' OR (visit_id IS NOT NULL AND ended_at IS NULL) OR vs='SELESAI' OR examined)),
-   count(*) FILTER(WHERE clinic_id=p_clinic AND (final_status='AKTIF' OR (visit_id IS NOT NULL AND ended_at IS NULL)))
- INTO l_used,l_pending,p_used,p_pending,d_used,d_pending FROM obligations;
- -- Historical, already closed tickets without reservation from before migration
- -- are accounted for conservatively in planned quotas (not outstanding workload).
- l_used:=l_used+(SELECT count(*) FROM sirasa.visits v JOIN sirasa.clinic_sessions s ON s.id=v.clinic_session_id
-    WHERE s.service_date=p_day AND s.shift_id=p_shift AND NOT EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations r WHERE r.ticket_id=v.ticket_id));
- p_used:=p_used+(SELECT count(*) FROM sirasa.visits v JOIN sirasa.clinic_sessions s ON s.id=v.clinic_session_id
-    WHERE s.service_date=p_day AND s.shift_id=p_shift AND s.clinic_id=p_clinic AND NOT EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations r WHERE r.ticket_id=v.ticket_id));
- d_used:=d_used+(SELECT count(*) FROM sirasa.visits v JOIN sirasa.clinic_sessions s ON s.id=v.clinic_session_id
-    WHERE s.service_date=p_day AND s.shift_id=p_shift AND s.clinic_id=p_clinic AND NOT EXISTS(SELECT 1 FROM sirasa.ticket_capacity_reservations r WHERE r.ticket_id=v.ticket_id));
- loket_free:=greatest(0,least(lp*sirasa.capacity_units_rev006(total_min,15,5)-l_used,la*sirasa.capacity_units_rev006(remain_min,15,5)-l_pending));
- poli_free:=greatest(0,least(pp*sirasa.capacity_units_rev006(total_min,15,3)-p_used,pa*sirasa.capacity_units_rev006(remain_min,15,3)-p_pending));
- doctor_free:=greatest(0,least(dp*sirasa.capacity_units_rev006(total_min,15+buffer_min,exam_min)-d_used,da*sirasa.capacity_units_rev006(remain_min,15+buffer_min,exam_min)-d_pending));
+   count(*) FILTER(WHERE clinic_id=p_clinic AND ((visit_id IS NULL AND final_status='AKTIF') OR (visit_id IS NOT NULL AND ended_at IS NULL)))
+ INTO l_pending,p_pending,d_pending FROM obligations;
+ loket_free:=greatest(0,la-l_pending);
+ poli_free:=greatest(0,pa-p_pending);
+ doctor_free:=greatest(0,da-greatest(0,d_pending-active_exam_credit));
  free_slots:=least(loket_free,poli_free,doctor_free);
- reason:=CASE WHEN free_slots>0 THEN 'Tersedia' WHEN loket_free=0 THEN 'Kapasitas Loket habis atau petugas belum aktif' WHEN poli_free=0 THEN 'Kapasitas Poli habis atau petugas belum aktif' ELSE 'Kapasitas Dokter habis atau dokter belum siap' END;
+ -- Distinguish operational eligibility from advisory workload, using existing reason field.
+ IF l_active=0 THEN reason:='Loket belum aktif';
+ ELSIF p_active=0 THEN reason:='Petugas Poli belum aktif';
+ ELSIF d_active=0 THEN reason:='Dokter belum siap atau belum aktif';
+ ELSIF free_slots>0 THEN reason:='Tersedia';
+ ELSE reason:='Estimasi penuh; tiket masih dapat diterbitkan'; END IF;
  RETURN NEXT;
 END; $$;
 
@@ -603,7 +632,8 @@ BEGIN
  IF t.final_status<>'AKTIF' OR t.service_date IS DISTINCT FROM d.work_date OR s.service_date IS DISTINCT FROM d.work_date OR s.shift_id IS DISTINCT FROM d.shift_id
     OR EXISTS(SELECT 1 FROM sirasa.visits WHERE ticket_id=t.id) THEN RAISE EXCEPTION 'Reservasi tidak sesuai tiket/shift'; END IF;
  SELECT * INTO q FROM sirasa.capacity_quote_rev006(d.work_date,d.shift_id,s.clinic_id,t.id);
- IF q.free_slots<1 THEN RAISE EXCEPTION 'Kapasitas tidak mencukupi: %',q.reason; END IF;
+ IF q.reason IS DISTINCT FROM 'Tersedia' AND q.reason IS DISTINCT FROM 'Estimasi penuh; tiket masih dapat diterbitkan' THEN
+   RAISE EXCEPTION 'Penerbitan tiket ditolak: %',q.reason; END IF;
  NEW.reserved_at:=clock_timestamp(); RETURN NEW;
 END; $$;
 
@@ -1420,7 +1450,8 @@ BEGIN
  PERFORM sirasa.capacity_lock_rev006();
  SELECT * INTO d FROM sirasa.capacity_loket_context_rev006(p_attendance_id,p_counter_id);
  SELECT * INTO q FROM sirasa.capacity_quote_rev006(d.work_date,d.shift_id,p_clinic_id);
- IF q.free_slots<1 THEN RAISE EXCEPTION 'Kapasitas tidak mencukupi: %',q.reason; END IF;
+ IF q.reason IS DISTINCT FROM 'Tersedia' AND q.reason IS DISTINCT FROM 'Estimasi penuh; tiket masih dapat diterbitkan' THEN
+   RAISE EXCEPTION 'Penerbitan tiket ditolak: %',q.reason; END IF;
  -- Avoid sequence allocation on existing session; transaction rollback protects rows, not identity sequences.
  SELECT id INTO session_id FROM sirasa.clinic_sessions WHERE clinic_id=p_clinic_id AND service_date=d.work_date AND shift_id=d.shift_id;
  IF session_id IS NULL THEN

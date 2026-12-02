@@ -54,10 +54,16 @@ def test_reject(db,kwargs):
     with pytest.raises(ManagementError):edit(**kwargs)
     assert db['writes']==0
 
-@pytest.mark.parametrize('start,end', [(time(0),time(12)),(time(12),time(23)),(time(22),time(6)),(time(12),time(12))])
+@pytest.mark.parametrize('start,end', [(time(0),'24:00'),(time(22),time(6)),(time(12),time(12))])
 def test_limits_still_active(db,start,end):
     with pytest.raises(SchedulingRuleError):edit(start=start,end=end)
     assert db['writes']==0
+
+@pytest.mark.parametrize('start,end', [(time(0),time(12)),(time(12),time(23)),(time(18),'24:00')])
+def test_rev006_normal_midnight_boundary_allowed(db,start,end):
+    assert edit(start=start,end=end)
+    assert db['shift']['start_time']==start and db['shift']['end_time']==end
+
 
 def test_references_block_edit_and_disable(db):
     db['usage']=1

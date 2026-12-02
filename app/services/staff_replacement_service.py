@@ -113,10 +113,10 @@ def _plan_assignment(conn, session, p, assignment_id, *, emergency=False):
         raise leave.AvailabilityError('Penugasan tidak cocok dengan kebutuhan efektif aktif.')
     if slot.blockers:
         raise leave.AvailabilityError('Kebutuhan belum valid: '+' '.join(slot.blockers))
-    _validate_neighbor_windows(d, duties, snapshots)
     same_day = [e for e in duties if e.window.work_date==d.window.work_date]
     if emergency and sum(e.user_id == staff_id for e in same_day) != 1:
         raise leave.AvailabilityError("Darurat multi-shift petugas belum didukung.")
+    _validate_neighbor_windows(d, duties, snapshots)
     same_slot = [e for e in same_day if e.key==d.key]
     if len(same_slot)!=slot.needed or not any(e.assignment_id==d.assignment_id for e in same_slot):
         raise leave.AvailabilityError('Jumlah penugasan existing tidak sesuai kebutuhan; perlu review.')

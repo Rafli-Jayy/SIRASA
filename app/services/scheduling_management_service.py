@@ -89,8 +89,8 @@ def _require_confirmed(session, confirmed):
 
 def create_shift(session,name,start,end,*,confirmed=False):
     _require_confirmed(session,confirmed)
-    if not isinstance(name,str) or not 1<=len(name.strip())<=40:
-        raise ManagementError('Nama shift wajib 1–40 karakter.')
+    if not isinstance(name,str) or not 1<=len(name.strip())<=40 or not name.isprintable():
+        raise ManagementError('Nama shift wajib 1–40 karakter yang dapat ditampilkan.')
     validate_normal_shift(ShiftWindow(date(2000,1,1),start,end))
     with _connect() as conn:
         repo.lock_configuration(conn); _authorized(conn,session)

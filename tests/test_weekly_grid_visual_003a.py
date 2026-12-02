@@ -10,7 +10,7 @@ from app.services import routine_policy_service as policy
 from test_routine_policy_002b import db, ADMIN, DAY
 from test_weekly_grid_002b import MASTERS, START
 
-FULL = dict(id=3, name='Layanan Harian', start_time=time(0), end_time=time(23,59), is_active=True)
+FULL = dict(id=3, name='Layanan Harian', start_time=time(0), end_time='24:00', is_active=True)
 INACTIVE = dict(id=8, name='Nonaktif', start_time=time(8), end_time=time(10), is_active=False)
 NIGHT = dict(id=9, name='Malam', start_time=time(22), end_time=time(6), is_active=True)
 
@@ -120,5 +120,16 @@ def test_keyboard_blocked_row_visible_and_not_saved(monkeypatch):
     result,screen=asyncio.run(run())
     assert any('4 master' in s and '3 dapat dipilih' in s for s in screen),screen
     assert any('Layanan Harian' in s and '—' in s for s in screen),screen
-    assert any('07.00–21.30' in s for s in screen),screen
+    assert any('kurang dari 24 jam' in s for s in screen),screen
     assert result[1][1]=={4} and all(3 not in ids for ids in result[1].values())
+
+
+def test_almost_full_day_is_valid_on_one_weekday():
+    allowed=dict(FULL,end_time=time(23,59))
+    draft=WeeklyDraft((allowed,),{},set(),str(START))
+    assert not draft.blocked_reason()
+    assert draft.toggle()
+    assert draft.validate(str(START),START)[1][1]=={3}
+    # Even valid individual shifts must respect cross-day separation.
+    assert draft.apply((1,2))
+    with pytest.raises(ValueError): draft.validate(str(START),START)

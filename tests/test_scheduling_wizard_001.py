@@ -20,7 +20,7 @@ ROW=dict(id=7,weekday=4,duty_type='LOKET',shift_id=4,needed=1,valid_from=DAY,val
 
 @pytest.fixture
 def db(monkeypatch):
-    state=dict(weekly=[deepcopy(ROW)],overrides=[],staff=[dict(id=3,role='LOKET'),dict(id=7,role='POLI'),dict(id=12,role='DOKTER')],
+    state=dict(holidays=(),stored=[],weekly=[deepcopy(ROW)],overrides=[],staff=[dict(id=3,role='LOKET'),dict(id=7,role='POLI'),dict(id=12,role='DOKTER')],
                locations=[dict(id=1,name=r,duty_type=r,is_active=True) for r in ('LOKET','POLI','DOKTER')],
                shifts=[dict(id=4,name='Sore',start_time=time(17,30),end_time=time(21),is_active=True)],
                periods=[],daily=[],duties=[],leave=[],mapping={1:[12]},now=NOW,status=('ADMIN',True),deps=False,writes=[],fail=False)
@@ -39,6 +39,8 @@ def db(monkeypatch):
         monkeypatch.setattr(w.inp,func,lambda *a,key=key:deepcopy(state[key]))
     monkeypatch.setattr(w.repo,'metadata',lambda *a:(deepcopy(state['periods']),deepcopy(state['daily'])))
     monkeypatch.setattr(w.gen,'existing_assignments',lambda *a:deepcopy(state['duties']))
+    monkeypatch.setattr(w.gen,'stored_windows',lambda *a:deepcopy(state['stored']))
+    monkeypatch.setattr(w.holiday_repo,'dates',lambda *a:state['holidays'])
     monkeypatch.setattr(w.gen,'doctor_room_eligibility',lambda *a:deepcopy(state['mapping']))
     monkeypatch.setattr(w.cfg,'has_dependencies',lambda *a:state['deps'])
     def insert(c,row,actor):
@@ -221,3 +223,10 @@ def test_wizard_ui_cancel_preview_keeps_choices(wizard_ui,db):
     c=wizard_ui.WizardController(SimpleNamespace(view=View(),call=call,list_pages=review))
     asyncio.run(c.choose())
     assert w.publish not in calls and db['writes']==[]
+
+
+def test_holiday_blocks_wizard_without_writes(db):
+    db['holidays']=(DAY,)
+    with pytest.raises(w.WizardError,match='libur'):
+        preview()
+    assert db['writes']==[]
