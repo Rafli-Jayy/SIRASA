@@ -44,7 +44,7 @@ def test_dashboard_counts_assignment_not_unfiltered():
     assert ui.assignment_counts(d)['LOKET']==(1,2,3)
     p=ui.dashboard_page(d)
     assert 'LOKET 1/2' in str(p.cards) and 'bukan jumlah dokter siap' in str(p.cards)
-    assert [k for k,_ in p.choices]==['monitor','users','facilities','schedules','attendance','history','voice','rollover','logout']
+    assert [k for k,_ in p.choices]==['monitor','users','facilities','schedules','attendance','history','voice','rollover','hsc','logout']
 
 
 def test_monitor_loket_order_and_stale_claim():

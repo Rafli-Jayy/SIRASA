@@ -128,3 +128,15 @@ def test_cancel_edit_ui(ui):
     class View:
         async def form(self,*a):return None
     c=ui.MasterShiftController(SimpleNamespace(view=View()));assert asyncio.run(c.form(SHIFT))==''
+
+
+def test_edit_rejects_gap_under_30_minutes(db, monkeypatch):
+    monkeypatch.setattr(m.management.inputs, 'shifts', lambda c: [
+        deepcopy(db['shift']),
+        dict(id=1, name='Pagi', start_time=time(7, 0), end_time=time(12, 0), is_active=True),
+        dict(id=9, name='Layanan Harian', start_time=time(0, 0), end_time=time(23, 59), is_active=True),
+    ])
+    with pytest.raises(ManagementError, match='30 menit|tumpang tindih|Bentrok'):
+        edit(start=time(12, 0), end=time(17, 0))
+    assert db['writes'] == 0
+    assert edit(start=time(12, 30), end=time(17, 0))

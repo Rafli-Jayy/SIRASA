@@ -82,8 +82,12 @@ class MasterShiftController:
             return ''
         start,end = parse_form_clock(v['start']),parse_form_clock(v['end'],end=True)
         validate_normal_shift(ShiftWindow(date(2000,1,1),start,end))
+        if old:
+            snapshot = await self.parent.call(management.snapshot)
+            if isinstance(snapshot, dict) and 'shifts' in snapshot:
+                master.validate_master_shift_gap(snapshot['shifts'], current_id=old['id'], start=start, end=end)
         lines = [v['name'], f'{start:%H:%M}–{format_shift_clock(end,end=True)} WIB',
-                 'Rentang 00:00–24:00; shift tidak boleh melewati batas tanggal.',
+                 'Rentang 00:00–24:00; jeda minimal 30 menit dari shift aktif lain.' if old else 'Rentang 00:00–24:00; shift tidak boleh melewati batas tanggal.',
                  'Tidak mengubah jadwal yang sudah tersimpan.']
         if old:
             lines.insert(0,f"Sebelumnya: {old['name']} · {old['start_time']:%H:%M}–{format_shift_clock(old['end_time'],end=True)}")

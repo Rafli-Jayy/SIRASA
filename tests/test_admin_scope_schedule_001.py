@@ -21,7 +21,7 @@ from test_schedule_calendar_003 import report, cal
 def test_admin_dashboard_eight_active_menus():
     session = UserSession(1, 'admin', 'Admin Fiktif', 'ADMIN')
     page = admin_monitor.dashboard_page(PreviewService().monitoring_snapshot(session, 'dashboard'))
-    assert [k for k, _ in page.choices] == ['monitor', 'users', 'facilities', 'schedules', 'attendance', 'history', 'voice', 'rollover', 'logout']
+    assert [k for k, _ in page.choices] == ['monitor', 'users', 'facilities', 'schedules', 'attendance', 'history', 'voice', 'rollover', 'hsc', 'logout']
 
 
 def test_removed_actions_cannot_dispatch(monkeypatch):
@@ -35,7 +35,7 @@ def test_removed_actions_cannot_dispatch(monkeypatch):
     ctrl = AdminController(ADMIN, View())
     monkeypatch.setattr(ctrl, 'dashboard', lambda: object())
     asyncio.run(ctrl.run())
-    hsc.assert_not_called(); operational.assert_not_called()
+    hsc.assert_called_once_with(ctrl); operational.assert_not_called()
 
 
 @pytest.mark.parametrize('ready', [True, False])

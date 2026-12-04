@@ -54,7 +54,7 @@ def schedule_status_style(value):
     if value == 'Hari libur':return 'class:warning'
     if value == 'Terjadwal':
         return 'class:success'
-    if value in ('Belum terjadwal', 'Perlu pemeriksaan jadwal', 'Belum ada petugas'):
+    if value in ('Belum terjadwal', 'Perlu pemeriksaan jadwal', 'Belum ada petugas', 'Belum lengkap'):
         return 'class:warning'
     if value.startswith('Lewat') or value in ('Ditutup', 'Shift ditutup', 'Riwayat penugasan', 'Riwayat / belum ada petugas'):
         return 'class:muted'
@@ -71,7 +71,12 @@ def week_table(report, day_status, days):
         total += len(active)
         missing += status == 'Belum terjadwal'
         if active and status != 'Hari libur':
-            status = 'Lewat · terjadwal' if day < report.observed_at.date() else 'Terjadwal'
+            if day < report.observed_at.date():
+                status = 'Lewat · terjadwal'
+            elif all(s.is_complete for s in active):
+                status = 'Terjadwal'
+            else:
+                status = 'Belum lengkap'
         rows[day] = (i, dict(day=days[day.weekday()], date=day.strftime('%d/%m'),
                             shifts=', '.join(s.name for s in active) or '—', status=status))
     return rows, [('Hari terjadwal', scheduled, 'class:number'),

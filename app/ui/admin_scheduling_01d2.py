@@ -67,18 +67,80 @@ class SchedulingController:
                 await self.parent.message('PENJADWALAN',error_message(exc),error=True)
 
     async def settings(self):
+        from ..services import routine_policy_service as policy
+        settings_bread = f'{BREAD} / Pengaturan Hari & Jam Buka'
+        shift_cols = [
+            ('name', 'Master shift', 24, 12, False),
+            ('hours', 'Jam pelayanan', 16, 11, False),
+            ('status', 'Status', 12, 8, False),
+        ]
         while True:
-            action=await self.view.menu(Page('PENGATURAN JAM PELAYANAN',cards=[('PENGATURAN AWAL',['Atur hari & shift rutin untuk penjadwalan otomatis.','Master Shift menyimpan template jam.','Menu lama tersedia untuk data historis dan konflik pola lama.'])],choices=[('routine','01  Atur & Lihat Hari / Shift Rutin'),('shifts','02  Kelola Master Shift'),('legacy','03  Pengaturan Penugasan Lama'),BACK],breadcrumb=BREAD))
-            if action in (None,'back'): return
-            if action=='routine':
+            data = await self.call(management.snapshot)
+            pol = await self.call(policy.snapshot)
+            shifts = sorted(data['shifts'], key=lambda s: (s['start_time'], s['id']))
+            active_shifts = sum(1 for s in shifts if s['is_active'])
+            latest_ver = pol['versions'][-1] if pol.get('versions') else None
+            routine_days = len({r.weekday for r in latest_ver.rows}) if latest_ver and hasattr(latest_ver, 'rows') else 0
+            metrics = [
+                ('Master shift aktif', active_shifts, 'class:success' if active_shifts else 'class:warning'),
+                ('Hari rutin aktif', routine_days, 'class:number'),
+                ('Pola lama relevan', len(data['patterns']), 'class:muted'),
+            ]
+            guide = [
+                '01  Atur & Lihat Hari / Shift Rutin : Acuan jam buka Senin–Minggu untuk jadwal otomatis.',
+                '02  Kelola Master Shift             : Template jam shift beserta validasi jeda minimal 30 menit.',
+                '03  Pengaturan Penugasan Lama       : Mode manual/historis untuk pola kebutuhan lama.',
+            ]
+            table_rows = {
+                s['id']: (idx, {
+                    'name': s['name'],
+                    'hours': f"{s['start_time']:%H:%M}–{format_shift_clock(s['end_time'], end=True)}",
+                    'status': 'Aktif' if s['is_active'] else 'Nonaktif',
+                })
+                for idx, s in enumerate(shifts, 1)
+            }
+            action = await self.view.menu(Page(
+                'PENGATURAN HARI & JAM BUKA',
+                cards=[('RINGKASAN KONFIGURASI', []), ('PANDUAN MENU', guide)],
+                card_metrics={0: metrics},
+                card_kinds={1: 'info'},
+                table_columns=shift_cols if table_rows else [],
+                table_rows=table_rows,
+                choices=[
+                    ('routine', '01  Atur & Lihat Hari / Shift Rutin'),
+                    ('shifts', '02  Kelola Master Shift'),
+                    ('legacy', '03  Pengaturan Penugasan Lama'),
+                    BACK,
+                ],
+                breadcrumb=settings_bread,
+            ))
+            if action in (None, 'back'): return
+            if action == 'routine':
                 from .admin_routine_policy_002b import RoutinePolicyController
                 await RoutinePolicyController(self).choose()
-            elif action=='shifts': await self.shifts()
-            elif action=='legacy': await self.legacy_settings()
+            elif action == 'shifts': await self.shifts()
+            elif action == 'legacy': await self.legacy_settings()
 
     async def legacy_settings(self):
+        legacy_bread = f'{BREAD} / Pengaturan Penugasan Lama'
         while True:
-            action=await self.view.menu(Page('PENGATURAN PENUGASAN LAMA',cards=[('MODE LAMA',['Memakai kebutuhan lokasi manual, bukan pengaturan rutin baru.'])],choices=[('patterns','Kelola pola kebutuhan manual'),('preview','Preview & simpan penugasan mingguan'),('manual','Jadwal khusus manual (jalur lama)'),BACK],breadcrumb=BREAD))
+            action = await self.view.menu(Page(
+                'PENGATURAN PENUGASAN LAMA',
+                cards=[('MODE LAMA', [
+                    'Jalur cadangan berbasis kebutuhan lokasi manual (bukan acuan rutin baru).',
+                    '01  Kelola pola kebutuhan manual     : Tambah atau pindah pola mingguan lama.',
+                    '02  Preview & simpan penugasan       : Generator mingguan berbasis pola lama.',
+                    '03  Jadwal khusus manual             : Wizard pengisian 1 tanggal tertentu.',
+                ])],
+                card_kinds={0: 'info'},
+                choices=[
+                    ('patterns', '01  Kelola pola kebutuhan manual'),
+                    ('preview', '02  Preview & simpan penugasan mingguan'),
+                    ('manual', '03  Jadwal khusus manual (jalur lama)'),
+                    BACK,
+                ],
+                breadcrumb=legacy_bread,
+            ))
             if action in (None,'back'): return
             if action=='patterns': await self.patterns()
             elif action=='preview': await self.preview()

@@ -16,7 +16,7 @@ def test_week_metrics_and_keys(ui004):
     rows, metrics = week_table(r, ui004.ScheduleCalendarController.day_status, DAYS)
     assert list(rows) == list(r.days)
     assert rows[DAY][1]['shifts'] == 'Sore'
-    assert rows[DAY][1]['status'] == 'Terjadwal'
+    assert rows[DAY][1]['status'] == 'Belum lengkap'
     assert rows[r.days[0]][0] == 1
     assert rows[r.days[-1]][0] == 7
     assert metrics[0][1] == metrics[1][1] == 1
@@ -37,7 +37,10 @@ def test_closed_shift_excluded_from_metrics_but_not_detail(ui004):
 def test_day_assignment_counts_and_index():
     r=report(rows=[daily(3)],assign=[assignment(role='LOKET'),assignment(role='DOKTER'),assignment(role='POLI',status='DIBATALKAN')])
     rows, metrics=day_table(r.on(DAY))
-    assert rows[('shift',4)][1]==dict(shift='Shift 03 — Sore',hours='17:30–21:00',loket='1',poli='0',dokter='1',status='Terjadwal')
+    assert rows[('shift',4)][1]==dict(shift='Shift 03 — Sore',hours='17:30–21:00',loket='1',poli='0',dokter='1',status='Belum lengkap')
+    r_full=report(rows=[daily(3)],assign=[assignment(role='LOKET'),assignment(role='POLI'),assignment(role='DOKTER')])
+    rows_full, _=day_table(r_full.on(DAY))
+    assert rows_full[('shift',4)][1]['status']=='Terjadwal'
     assert [m[1] for m in metrics]==[1,1,0,1]
 
 
@@ -57,6 +60,7 @@ def test_table_width_and_status_tone():
     assert schedule_table_widths([],38,2)==[]
     assert schedule_status_style('Terjadwal')=='class:success'
     assert schedule_status_style('Belum terjadwal')=='class:warning'
+    assert schedule_status_style('Belum lengkap')=='class:warning'
     assert schedule_status_style('Lewat · terjadwal')=='class:muted'
 
 

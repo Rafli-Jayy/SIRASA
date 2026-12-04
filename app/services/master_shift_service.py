@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from datetime import date
 from . import scheduling_management_service as management
-from .scheduling_rules import ShiftWindow, validate_normal_shift, format_shift_clock
+from .scheduling_rules import END_OF_DAY, ShiftWindow, validate_normal_shift, validate_shift_gap, format_shift_clock
 from ..repositories import master_shift_repo as repo
 from ..utils.permissions import require_role
 
@@ -15,6 +15,36 @@ class MasterDetail:
     @property
     def editable(self):
         return not any(count for _, count in self.usage)
+
+
+def _is_full_day_template(shift):
+    start = shift.get('start_time')
+    end = shift.get('end_time')
+    if start is None or end is None:
+        return False
+    return start.hour == 0 and start.minute == 0 and (
+        end == END_OF_DAY or (end.hour == 23 and end.minute == 59)
+    )
+
+
+def validate_master_shift_gap(shifts, *, current_id=None, start, end):
+    new_window = ShiftWindow(date(2000, 1, 1), start, end)
+    validate_normal_shift(new_window)
+    for other in shifts:
+        if current_id is not None and other.get('id') == current_id:
+            continue
+        if other.get('is_active') is not True:
+            continue
+        if 'start_time' not in other or 'end_time' not in other:
+            continue
+        if _is_full_day_template(other):
+            continue
+        other_window = ShiftWindow(date(2000, 1, 1), other['start_time'], other['end_time'])
+        try:
+            validate_shift_gap(new_window, other_window)
+        except ValueError as exc:
+            label = f"{other['name']} ({other['start_time']:%H:%M}–{format_shift_clock(other['end_time'], end=True)})"
+            raise management.ManagementError(f"Bentrok dengan {label}: {exc}") from exc
 
 
 def detail(session, shift_id):
@@ -51,10 +81,12 @@ def change(session, expected, name, start, end, *, deactivate=False, confirmed=F
             # Deactivation is not a concealed edit; legacy hours may be invalid.
             if (name, start, end) != (fresh['name'], fresh['start_time'], fresh['end_time']):
                 raise management.ManagementError('Nonaktifkan tidak boleh sekaligus mengubah jam atau nama.')
-        else:
+        all_shifts = management.inputs.shifts(conn)
+        if not deactivate:
             validate_normal_shift(ShiftWindow(date(2000, 1, 1), start, end))
+            validate_master_shift_gap(all_shifts, current_id=fresh['id'], start=start, end=end)
         if any(s['id'] != fresh['id'] and s['name'].casefold() == name.casefold()
-               for s in management.inputs.shifts(conn)):
+               for s in all_shifts):
             raise management.ManagementError('Nama shift sudah digunakan.')
         active = not deactivate
         if (name, start, end, active) == (fresh['name'], fresh['start_time'], fresh['end_time'], fresh['is_active']):

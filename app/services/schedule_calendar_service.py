@@ -37,9 +37,13 @@ class CalendarShift:
         return datetime.combine(self.day,self.start,WIB)-EDIT_LEAD
 
     @property
+    def is_complete(self):
+        return all(c > 0 for c in self.counts)
+
+    @property
     def display_status(self):
         if self.status=='DITUTUP':return 'Ditutup'
-        if self.active:return 'Terjadwal'
+        if self.active:return 'Terjadwal' if self.is_complete else 'Belum lengkap'
         if self.assignments:return 'Riwayat penugasan'
         return 'Belum ada petugas'
 

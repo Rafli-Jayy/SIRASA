@@ -86,6 +86,9 @@ class AdminController:
                     elif action=='rollover':
                         from .admin_rollover import RolloverController
                         await RolloverController(self).choose()
+                    elif action=='hsc':
+                        from . import admin_hsc
+                        await admin_hsc.show(self)
                     elif action=='schedules':
                         from .admin_scheduling_01d2 import SchedulingController
                         await SchedulingController(self).choose()

@@ -30,7 +30,7 @@ def test_dashboard_no_false_attendance():
     assert 'bukan kehadiran' in str(p.cards)
     assert [k for k,_ in p.choices]==['users','facilities','logout']
     live=AdminController(SESSION,View(),s).dashboard()
-    assert [k for k,_ in live.choices]==['monitor','users','facilities','schedules','attendance','history','voice','rollover','logout']
+    assert [k for k,_ in live.choices]==['monitor','users','facilities','schedules','attendance','history','voice','rollover','hsc','logout']
 
 @pytest.mark.parametrize('kind,values', [
     ('users',dict(name='Petugas',username='test',role='LOKET',password='example-test12',confirm='example-test12')),

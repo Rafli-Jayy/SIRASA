@@ -156,6 +156,11 @@ def dates(session,mode,day=None):
         return auto.target_dates(gen.database_now(conn).astimezone(WIB).date(),mode,day)
 
 
+def has_complete_chain(facilities):
+    roles={f.role for f in facilities if f.user_id is not None}
+    return {'LOKET','POLI','DOKTER'}.issubset(roles)
+
+
 def saveable(plan):
     return tuple(d for d in plan.days if d.state=='ADA USULAN' and proposed(d))
 
@@ -178,7 +183,10 @@ def publish(session, expected, *, confirmed=False):
             for sp in d.shifts:
                 selected_facilities=[f for f in sp.facilities if f.user_id is not None]
                 if not selected_facilities: continue
-                s=sp.shift; window=ShiftWindow(d.day,s.start,s.end); windows.append(window)
+                s=sp.shift
+                if not has_complete_chain(selected_facilities):
+                    raise FlowError(f'Rantai layanan shift {s.name} pada {d.day} belum lengkap (wajib minimal 1 Loket, 1 Poli, dan 1 Dokter).')
+                window=ShiftWindow(d.day,s.start,s.end); windows.append(window)
                 validate_normal_change(gen.database_now(conn),new=window)
                 did=repo.insert_daily(conn,period_map[begin],d.day,s,session.user_id); daily.append(did)
                 cfg.audit(conn,session.user_id,'CREATE','daily_shifts',did,'FLOW-004: identitas shift draft')

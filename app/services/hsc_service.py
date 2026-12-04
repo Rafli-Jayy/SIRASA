@@ -174,3 +174,28 @@ def targets(session, day, action):
         if action=='FORCE_CANCEL':
             return [(x['id'],f"#{x['id']} · {x['reason']}") for x in b['holidays'] if x['cancelled_at'] is None]
         raise ValueError('Jenis target tidak valid.')
+
+
+def day_summary(session, day):
+    require_role(session, 'ADMIN')
+    if type(day) is not date:
+        raise ValueError('Tanggal wajib valid.')
+    with open_connection(load_settings()) as conn:
+        conn.execute('SET TRANSACTION READ ONLY')
+        _authorize(conn, session)
+        now_day = repo.now(conn).astimezone(WIB).date()
+        b = repo.snapshot(conn, day)
+        shifts = list(b.get('shifts') or ())
+        duties = list(b.get('duties') or ())
+        holidays = [h for h in (b.get('holidays') or ()) if h.get('cancelled_at') is None]
+        return {
+            'day': day,
+            'today': now_day,
+            'shifts': shifts,
+            'duties_active': sum(1 for d in duties if d.get('status') == 'TERJADWAL'),
+            'holidays': holidays,
+            'tickets': len(b.get('tickets') or ()),
+            'sessions': len(b.get('sessions') or ()),
+            'attendance_open': sum(1 for a in (b.get('attendance') or ()) if a.get('checked_out_at') is None),
+            'blocked': bool(b.get('blocked')),
+        }
