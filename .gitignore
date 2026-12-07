@@ -77,15 +77,11 @@ docs/DAFTAR_DATA_SEED_SIRASA_TANPA_ANTRIAN.docx
 # Backup installer patch lama
 .sirasa_patch_backups/
 
-if (-not (Select-String -Path .gitignore -Pattern "SIRASA V4 CHECKPOINT" -Quiet)) {
-@'
-
 # SIRASA V4 CHECKPOINT
 *.zip
 *.7z
 *.rar
 *.bak
-*.dump
 *.backup
 *_REPORT_*.txt
 *_JOURNAL_*.json
@@ -93,6 +89,6 @@ if (-not (Select-String -Path .gitignore -Pattern "SIRASA V4 CHECKPOINT" -Quiet)
 *_BACKUP_*/
 arsip_testing_*/
 sirasa_dev_workspace/
-.sirasa_patch_backups/
-'@ | Add-Content -Path .gitignore -Encoding UTF8
-}
+patches/
+tools/
+sirasa_voice_benchmark/
