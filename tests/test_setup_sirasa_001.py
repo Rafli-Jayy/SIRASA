@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-INSTALLER = Path(__file__).resolve().parents[1] / 'setup_sirasa.py'
+INSTALLER = Path(__file__).resolve().parents[1] / 'installer' / 'setup_sirasa.py'
 if not INSTALLER.is_file():
     pytest.skip('Installer historis SETUP-SIRASA-001 tidak tersedia pada baseline ini; 8 test installer belum dijalankan.', allow_module_level=True)
 SPEC = importlib.util.spec_from_file_location('setup_sirasa', INSTALLER)
