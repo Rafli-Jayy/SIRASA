@@ -1,104 +1,155 @@
-# SIRASA — DEV-002A (Bootstrap Admin & Login)
+# SIRASA — Sistem Informasi Antrean Rumah Sakit
 
-Fondasi Python **SIRASA versi 14 November 2026 (23 tabel)**, dilanjutkan dengan autentikasi sederhana yang terpisah per lapisan. Proyek untuk simulasi antrean rawat jalan berbasis CLI, **bukan perangkat lunak rumah sakit produksi**.
+**SIRASA** adalah aplikasi simulasi manajemen antrean rawat jalan rumah sakit berbasis **Python CLI** dengan basis data **PostgreSQL** (`schema sirasa`, zona waktu `Asia/Jakarta` UTC+7), pembaruan antrean *real-time* (`LISTEN/NOTIFY`), serta pengumuman panggilan suara otomatis berbasis **Text-to-Speech (TTS) offline** (Piper TTS).
 
-## Fitur yang tersedia
+> Proyek ini dikembangkan sebagai sistem simulasi/akademik untuk alur layanan rawat jalan, bukan perangkat lunak medis produksi.
 
-- Pemeriksaan kesiapan schema `sirasa` (23 tabel, 4 view, 12 function, 11 trigger).
-- **Bootstrap Admin pertama** melalui perintah khusus, **tanpa password bawaan**.
-- Login menggunakan username (case-insensitive) dan bcrypt.
-- Akun nonaktif ditolak dengan pesan login umum.
-- Session di memori masing-masing terminal, tidak tersimpan di database.
-- Dashboard sementara menampilkan identitas dan role, dengan pilihan Refresh / Logout.
-- `permissions.require_role()` untuk batas akses berdasarkan role (fitur operasional menyusul).
+---
 
-**Belum tersedia:** pengelolaan akun petugas, jadwal dan check-in, pemeriksaan penugasan aktif per Poli, antrean Kios/Loket/Poli, pemeriksaan dokter, TTS, serta pembatasan percobaan login. Saat ini belum bisa dipakai untuk layanan nyata.
+## Fitur Utama
 
-## Instalasi di Windows PowerShell
+### 1. Autentikasi & Hak Akses Berbasis Peran (RBAC)
+- Login menggunakan `username` (*case-insensitive*) dan verifikasi password **bcrypt** (minimal 12 karakter, maksimal 72 byte UTF-8).
+- Pembatasan akses per peran (`ADMIN`, `LOKET`, `POLI`, `DOKTER`) dengan pesan kegagalan login seragam.
+- Mendukung multi-terminal independen (satu terminal satu sesi).
 
-1. Ekstrak ZIP ke folder yang baru, misalnya `SIRASA_DEV002A_AUTH`, dan buka PowerShell di folder tersebut.
-2. Siapkan Python 3.11+ dan buat virtual environment:
+### 2. Administrator IT / Manajemen (`ADMIN`)
+- **Manajemen Petugas**: kelola akun pengguna, reset password, aktivasi akun, dan kualifikasi Poli khusus `DOKTER` (`doctor_clinic_eligibility`).
+- **Manajemen Fasilitas**: kelola data Poli, Ruang pemeriksaan, dan Loket pendaftaran.
+- **Jadwal & Penugasan**: atur template shift, jadwal mingguan rutin, penugasan harian, hari libur operasional, serta penggantian petugas darurat.
+- **Monitoring Pelayanan & Kesiapan**: pantau antrean berjalan, status kehadiran/kesiapan petugas, serta log aktivitas sistem.
+- **Pengaturan Suara & Pengumuman**: konfigurasi engine TTS lokal dan pengujian suara (*test voice*).
+- **Penutupan Harian & Kendali Khusus**: tinjau dan tutup transaksi hari layanan sebelumnya tanpa menghapus riwayat, serta intervensi kendali khusus (*HSC*).
 
-   ```powershell
-   py -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   ```
+### 3. Petugas Loket (`LOKET`)
+- Penerbitan nomor antrean harian dan pemanggilan antrean Loket secara otomatis maupun manual.
+- Pendaftaran pasien dan penentuan Poli tujuan sesuai ketersediaan sesi/kapasitas.
 
-3. Buat file `.env` lalu sesuaikan parameter PostgreSQL di komputer sendiri:
+### 4. Petugas Poli (`POLI`)
+- Pemantauan antrean pasien yang sudah terdaftar ke Poli terkait.
+- Pemanggilan pasien dengan pengumuman suara TTS (termasuk nama pasien) dan serah terima ke Dokter.
 
-   ```powershell
-   Copy-Item .env.example .env
-   notepad .env
-   ```
+### 5. Dokter (`DOKTER`)
+- Check-in kesiapan (`SIAP`) dengan pemilihan ruang/jadwal otomatis.
+- Alur pemeriksaan pasien terstruktur dalam **6 langkah**: *Anamnesis → Vital → Fisik → Diagnosis → Tindakan → Review*, termasuk pencatatan rekam pemeriksaan dan transfer/rujukan.
 
-   Parameter penting: `DB_HOST=localhost`, `DB_PORT=5432`, `DB_NAME=sirasa_db`, `DB_USER=postgres`, `DB_PASSWORD` (password lokal). Pastikan schema `sirasa` dari file tanggal **14 November** sudah terpasang. **Jangan impor SQL lagi.**
+### 6. Sinkronisasi Real-Time & Worker Suara
+- Menggunakan `LISTEN/NOTIFY` PostgreSQL (kanal `sirasa_ui_v1`) agar perubahan antrean langsung terlihat antar-terminal tanpa polling berlebih.
+- **Voice Worker** memutar panggilan suara antrean secara lokal dan mencatat event ke `tts_events`.
 
-4. **Jika belum ada Admin**, jalankan satu kali di komputer yang tepercaya:
+---
 
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.bootstrap_admin
-   ```
+## Arsitektur & Teknologi
 
-   Isi nama lengkap, username (3–50 karakter: huruf, angka, underscore), password unik (minimal 12 karakter dan maks. 72 byte UTF-8), dan konfirmasi. Input password tersembunyi. Skrip memeriksa bahwa **belum ada pengguna ber-role `ADMIN`**, termasuk Admin yang nonaktif. Jika sudah ada, skrip menolak pembuatan ulang. Bila sebelumnya pernah menambahkan Admin lewat pgAdmin, **jangan jalankan bootstrap**; gunakan akun yang sudah ada.
+| Komponen | Teknologi / Keterangan |
+| :--- | :--- |
+| Bahasa & Runtime | Python 3.11+ |
+| Antarmuka Terminal (CLI) | `rich`, `questionary`, `prompt_toolkit` |
+| Basis Data | PostgreSQL 14+ (`schema sirasa`: 40 tabel, 4 view, 66 function, 47 trigger) |
+| Driver Database | `psycopg[binary]` v3 (termasuk `LISTEN/NOTIFY`) |
+| Keamanan Password | `bcrypt` & `pgcrypto` |
+| Konfigurasi Environment | `python-dotenv` (`.env`) |
+| Text-to-Speech (TTS) | Piper TTS lokal (`assets/tts`) |
+| Pengujian | `pytest` |
 
-5. Jalankan SIRASA:
+---
 
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.main
-   ```
-
-   Pilih **Login petugas** → masukkan username dan password. Setelah login, dashboard sementara menampilkan role; pilih **Logout** untuk kembali ke menu awal.
-
-## Alur kode yang dipakai
+## Struktur Direktori Utama
 
 ```text
-app.main
- └─ ui.router
-     ├─ ui.login.ask_credentials()           # Form input saja
-     ├─ services.auth_service.login()       # Aturan autentikasi
-     │   ├─ repositories.user_repo          # SELECT sirasa.users
-     │   └─ core.security.verify_password() # bcrypt
-     └─ ui.dashboard.run_dashboard()         # Tampilkan role / logout
-
-app.bootstrap_admin
- └─ ui.bootstrap.ask_initial_admin()          # Input setup awal
-     └─ services.bootstrap_service.bootstrap_first_admin()
-         ├─ core.security.hash_password()    # bcrypt
-         └─ repositories.user_repo           # advisory transaction lock,
-                                             # cek Admin, INSERT Admin
+SIRASA/
+├── app/
+│   ├── core/            # Keamanan, permissions, session, dan engine TTS
+│   ├── repositories/    # Akses data PostgreSQL (SQL terparameterisasi)
+│   ├── services/        # Logika bisnis per modul & penjadwalan
+│   ├── ui/              # Tampilan CLI interaktif per role
+│   ├── utils/           # Helper formatting, security, dan engine suara
+│   ├── bootstrap_admin.py
+│   ├── config.py
+│   ├── db.py            # Koneksi database & pemeriksaan schema
+│   ├── launcher.py      # Launcher utama (UI + Voice Worker)
+│   ├── main.py          # Entry point aplikasi tanpa managed worker
+│   ├── realtime.py      # Listener LISTEN/NOTIFY PostgreSQL
+│   └── voice_worker.py  # Worker pemutar pengumuman suara
+├── sql/
+│   ├── SIRASA_SCHEMA_FINAL.sql  # Skema database final (40 tabel)
+│   ├── migrations/              # Riwayat migrasi SQL
+│   └── diagnostics/             # Skrip audit & verifikasi read-only
+├── tests/               # Unit & integration test suite
+├── docs/                # Dokumentasi teknis & alur program
+├── .env.example         # Template konfigurasi environment
+└── requirements.txt     # Daftar dependensi Python
 ```
 
-Petugas Kios menggunakan role database `LOKET` dengan penugasan `PENERBIT_TIKET` (akan diimplementasikan DEV-003). Dashboard antrean publik direncanakan menjadi fungsi modul Petugas Poli, bukan role login tambahan.
+---
 
-Lebih rinci: `docs/ALUR_PROGRAM.md` dan `docs/ALUR_AUTH.md`.
+## Instalasi & Menjalankan Aplikasi (Windows PowerShell)
 
-## Keamanan dan batasan
-
-- **Password Admin tidak ditulis ke file**, disimpan sebagai hash bcrypt di database. `.env` harus tetap pribadi dan tercantum di `.gitignore`.
-- SQL menggunakan parameter `%s`, bukan menyusun query dari input pengguna.
-- Dua terminal dapat login terpisah; logout pada satu proses tidak mengakhiri sesi terminal lain.
-- Bootstrap diatur *sekali* secara transaksional, menggunakan PostgreSQL `pg_advisory_xact_lock` agar dua proses tidak sama-sama membuat Admin.
-- Akun PostgreSQL yang dapat menjalankan bootstrap harus dikelola dengan aman. Setup awal hanya untuk lingkungan lokal yang tepercaya; bukan proses pendaftaran publik.
-- Pengecekan izin berbasis role sudah disiapkan, tetapi **belum mencakup pemeriksaan penugasan aktif**. Role saja tidak cukup untuk mengizinkan tindakan pelayanan.
-- Tidak ada lockout/rate limit login pada versi ini; tambah sebelum deployment non-demo.
-- Kegagalan login tidak membocorkan apakah username, password, atau status akun yang salah.
-
-## Pengujian
-
+### 1. Clone Repositori & Siapkan Virtual Environment
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+git clone https://github.com/Rafli-Jayy/SIRASA.git
+cd SIRASA
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Pengujian unit tidak menulis ke database. Pengujian integrasi opsional **read-only** terhadap PostgreSQL lokal:
+### 2. Konfigurasi Database PostgreSQL
+1. Buat database baru bernama `sirasa_db` di PostgreSQL / pgAdmin 4.
+2. Impor dan jalankan `sql/SIRASA_SCHEMA_FINAL.sql` pada `sirasa_db` untuk membuat schema `sirasa` beserta seluruh tabel, view, fungsi, dan trigger.
+3. Jika memerlukan data akun awal, jalankan skrip seed akun (`SEED_AKUN_SIRASA.sql`) atau buat Admin pertama lewat CLI pada langkah 4.
 
+### 3. Konfigurasi `.env`
 ```powershell
-$env:SIRASA_RUN_PG_TESTS = '1'
-.\.venv\Scripts\python.exe -m pytest -q -m integration
-Remove-Item Env:SIRASA_RUN_PG_TESTS
+Copy-Item .env.example .env
+notepad .env
 ```
 
-Di lingkungan pembuatan paket, **61 test lulus, 2 dilewati** karena tidak ada server PostgreSQL lokal maupun paket bcrypt. Tes unit keamanan menggunakan *fake backend* untuk mengecek perilaku dan alur program; **hashing bcrypt asli dan setup/login langsung ke PostgreSQL belum diuji di sana**. Jalankan tes dan lakukan bootstrap/login pada database milikmu untuk validasi akhir.
+Sesuaikan parameter koneksi database dan TTS lokal:
+```env
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=sirasa_db
+DB_USER=postgres
+DB_PASSWORD=password_postgres_anda
+DB_CONNECT_TIMEOUT=5
+APP_NAME=SIRASA
 
-## File SQL referensi
+TTS_ASSETS_DIR=assets/tts
+TTS_LENGTH_SCALE=1.1
+TTS_TIMEOUT_SECONDS=45
+TTS_POLL_SECONDS=0.3
+SIRASA_NO_MOTION=0
+```
 
-`sql/schema_reference_14nov.sql` hanya untuk referensi. **Jangan jalankan ulang** pada database yang tabelnya sudah terpasang. DEV-002A tidak mengubah DDL, tidak membuat data demo, dan tidak menghapus data SIRASA yang ada.
+### 4. Verifikasi Database & Buat Admin Pertama (Jika Belum Ada)
+Cek koneksi dan kesiapan schema:
+```powershell
+.\.venv\Scripts\python.exe -m app.db
+```
+
+Jika database belum memiliki akun `ADMIN` sama sekali, jalankan satu kali:
+```powershell
+.\.venv\Scripts\python.exe -m app.bootstrap_admin
+```
+*(Lewati langkah ini jika akun Admin sudah dimasukkan melalui skrip seed SQL.)*
+
+### 5. Jalankan Aplikasi SIRASA
+- **Mode Lengkap (UI + Voice Worker lokal):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m app.launcher
+  ```
+- **Mode Klien (tanpa Voice Worker lokal, cocok untuk terminal kedua/petugas lain):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m app.launcher --client
+  ```
+- **Menjalankan UI saja secara langsung:**
+  ```powershell
+  .\.venv\Scripts\python.exe -m app.main
+  ```
+
+---
+
+## Catatan Keamanan
+- Jangan pernah mengunggah file `.env` atau kredensial database ke repositori Git.
+- Password pengguna disimpan menggunakan hash `bcrypt` (`password_hash`), tidak pernah dalam teks biasa.
+- Seluruh query SQL menggunakan parameter binding untuk mencegah SQL injection.

@@ -326,7 +326,7 @@ def _run_psql(args: list[str], *, env: dict[str, str], step: str) -> str:
     return res.stdout.strip()
 
 
-def install_db(root: Path, *, dry_run: bool = False) -> list[str]:
+def install_db(root: Path, *, with_seed: bool = False, dry_run: bool = False) -> list[str]:
     root = Path(root)
     env = _parse_env(root / ".env")
     if not env:
@@ -396,6 +396,9 @@ def install_db(root: Path, *, dry_run: bool = False) -> list[str]:
     else:
         log.append("Lewati: schema sirasa sudah ada")
 
+    if with_seed:
+        log.extend(install_seed(root, dry_run=False))
+
     _say("[DB 3/3] Mengecek akun Admin pertama...")
     admin_count = _run_psql(
         base_args + ["-d", db_name, "-tAc", "SELECT count(*) FROM sirasa.users WHERE role='ADMIN'"],
@@ -411,6 +414,43 @@ def install_db(root: Path, *, dry_run: bool = False) -> list[str]:
     else:
         log.append("Lewati: akun ADMIN sudah ada")
     return log
+
+
+def install_seed(root: Path, *, dry_run: bool = False) -> list[str]:
+    root = Path(root)
+    env = _parse_env(root / ".env")
+    if not env:
+        raise InstallError(
+            "File .env belum ada. Jalankan instalasi aplikasi dulu, lalu isi DB_PASSWORD."
+        )
+    db_host = env.get("DB_HOST", "localhost") or "localhost"
+    db_port = env.get("DB_PORT", "5432") or "5432"
+    db_name = env.get("DB_NAME", "sirasa_db") or "sirasa_db"
+    db_user = env.get("DB_USER", "postgres") or "postgres"
+    if not DB_IDENT_RE.fullmatch(db_name):
+        raise InstallError("DB_NAME di .env hanya boleh huruf, angka, dan underscore.")
+    seed_file = root / "sql" / "SIRASA_SEED_V4.sql"
+    if not seed_file.is_file():
+        raise InstallError("sql/SIRASA_SEED_V4.sql tidak ditemukan di proyek.")
+
+    if dry_run:
+        return [f"[dry-run] Jalankan {seed_file} pada {db_name} (dilewati jika users sudah terisi)"]
+
+    psql = _find_psql()
+    if psql is None:
+        raise InstallError(
+            "psql tidak ditemukan. Instal PostgreSQL 18 dulu, isi DB_PASSWORD di .env, lalu ulangi."
+        )
+    proc_env = dict(os.environ)
+    if env.get("DB_PASSWORD"):
+        proc_env["PGPASSWORD"] = env["DB_PASSWORD"]
+    base_args = [psql, "-U", db_user, "-h", db_host, "-p", str(db_port), "-d", db_name]
+    user_count = _run_psql(base_args + ["-tAc", "SELECT count(*) FROM sirasa.users"], env=proc_env, step="cek users")
+    if user_count != "0":
+        return ["Lewati: sirasa.users sudah berisi data (seed V4 tidak menimpa data)."]
+    _say("[Seed] Memasang data contoh V4 (akun, poli, ruang, loket, kualifikasi dokter, shift, pasien)...")
+    _run_psql(base_args + ["-v", "ON_ERROR_STOP=1", "-f", str(seed_file)], env=proc_env, step="impor sql/SIRASA_SEED_V4.sql")
+    return ["Pasang seed V4: sql/SIRASA_SEED_V4.sql (admin1 / admin1_2026)"]
 
 
 def check_status(root: Path) -> list[str]:
@@ -482,7 +522,8 @@ def _menu(root: Path) -> int:
         print("\n".join(install_piper(root)))
         print("\nUji suara dengan: .\\.venv\\Scripts\\python.exe -m app.voice_worker --test-voice")
     elif choice == "4":
-        print("\n".join(install_db(root)))
+        use_seed = input("Pasang data contoh V4 (13 akun, poli, ruang, loket, pasien)? [y/N]: ").strip().lower() == "y"
+        print("\n".join(install_db(root, with_seed=use_seed)))
         print("\nSelesai. Jalankan SIRASA dengan: .\\.venv\\Scripts\\python.exe -m app.launcher")
     else:
         print("Pilihan tidak valid.")
@@ -495,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true")
     parser.add_argument(
         "--mode",
-        choices=("client", "speaker", "piper", "sherpa", "db"),
+        choices=("client", "speaker", "piper", "sherpa", "db", "seed"),
     )
     parser.add_argument("--source", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -521,6 +562,8 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(install_sherpa(root, args.source, dry_run=args.dry_run)))
         elif args.mode == "db":
             print("\n".join(install_db(root, dry_run=args.dry_run)))
+        elif args.mode == "seed":
+            print("\n".join(install_seed(root, dry_run=args.dry_run)))
         return 0
     except InstallError as exc:
         print(f"Gagal: {exc}", file=sys.stderr)
